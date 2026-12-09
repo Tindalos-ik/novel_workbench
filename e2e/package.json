@@ -1,0 +1,16 @@
+{
+  "name": "novel-workbench-e2e",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3",
+    "yaml": "2.9.1"
+  }
+}

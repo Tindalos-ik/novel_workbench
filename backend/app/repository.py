@@ -1,0 +1,181 @@
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from .domain import DEFAULT_CATEGORIES, normalize
+from .errors import WorkbenchError
+from .files import checked, compare, move_atomic, read_bytes, version, write_atomic
+from .markdown import count_words, dump, load
+from .models import Collection as C
+from .models import Document, Resource, utcnow
+
+
+ID_NAME = re.compile(r"[0-9a-f]{32}").fullmatch
+OUTLINE_SCOPES = ("book", "volume", "chapter")
+DIRECTORIES = ("chapters", "outlines", *OUTLINE_SCOPES, "worldbuilding", "characters",
+               "timelines", "foreshadowing", "corpus", ".workspace")
+ORDER_STEP = 1024
+
+
+@dataclass(slots=True)
+class Stored:
+    path: Path
+    document: Document
+    disk_version: str
+    revision: str
+
+    def resource(self, *, words: int | None = None) -> Resource:
+        return Resource(**self.document.model_dump(), version=self.revision,
+                        words=count_words(self.document.body) if words is None else words)
+
+
+class Repository:
+    def __init__(self, root: Path):
+        self.root = root
+
+    def location(self, collection: C, document: Document) -> Path:
+        if collection == C.VOLUMES:
+            return self.root / "chapters" / document.id / "volume.json"
+        if collection == C.CHAPTERS:
+            return self.root / "chapters" / document.parent_id / f"{document.id}.md"
+        if collection == C.OUTLINES:
+            return self.root / "outlines" / document.meta["scope"] / f"{document.id}.md"
+        suffix = ".json" if document.kind == "timeline" else ".md"
+        return self.root / collection / f"{document.id}{suffix}"
+
+    def _stored(self, path: Path, document: Document, raw: bytes) -> Stored:
+        disk_version = version(raw)
+        # A move in a third-party editor changes the revision, even with identical bytes.
+        revision = version(f"{disk_version}:{path.relative_to(self.root).as_posix()}".encode())
+        return Stored(path, document, disk_version, revision)
+
+    def _read(self, collection: C, path: Path) -> Stored:
+        raw = read_bytes(path)
+        try:
+            if path.suffix == ".json":
+                document = Document.model_validate_json(raw)
+            else:
+                meta, body = load(raw)
+                if collection == C.CHAPTERS:
+                    meta["parent_id"] = path.parent.name
+                document = Document.model_validate({**meta, "body": body})
+            document = normalize(collection, document)
+            expected = self.location(collection, document)
+            if (path.name != expected.name if collection == C.OUTLINES else path != expected):
+                raise ValueError("document name or directory differs from metadata")
+        except (ValueError, yaml.YAMLError, WorkbenchError, RecursionError) as exc:
+            raise WorkbenchError(409, f"资源文件格式不正确：{path.relative_to(self.root).as_posix()}。") from exc
+        return self._stored(path, document, raw)
+
+    @staticmethod
+    def _entries(directory: Path):
+        if checked(directory, directory=True, missing=True):
+            yield from directory.iterdir()
+
+    def _files(self, directory: Path, *suffixes: str, key: str | None = None):
+        if key is None:
+            for entry in self._entries(directory):
+                if entry.suffix in suffixes and ID_NAME(entry.stem):
+                    yield entry
+        elif checked(directory, directory=True, missing=True):
+            for suffix in suffixes:
+                entry = directory / f"{key}{suffix}"
+                if checked(entry, directory=False, missing=True):
+                    yield entry
+
+    def _paths(self, collection: C, key: str | None = None, *, parent: str | None = None):
+        if collection in (C.VOLUMES, C.CHAPTERS):
+            chapters = self.root / "chapters"
+            volume_id = key if collection == C.VOLUMES else parent
+            if volume_id is None:
+                volumes = self._entries(chapters)
+            elif checked(chapters, directory=True, missing=True):
+                volumes = (chapters / volume_id,)
+            else:
+                return
+            for volume in volumes:
+                if not ID_NAME(volume.name) or not checked(volume, directory=True, missing=True):
+                    continue
+                config = volume / "volume.json"
+                exists = checked(config, directory=False, missing=True)
+                if collection == C.VOLUMES:
+                    if exists:
+                        yield config
+                else:
+                    for chapter in self._files(volume, ".md", key=key):
+                        if not exists:
+                            raise WorkbenchError(409, "章节所在的分卷缺少 volume.json。")
+                        yield chapter
+        elif collection == C.OUTLINES:
+            outlines = self.root / "outlines"
+            if checked(outlines, directory=True, missing=True):
+                for scope in OUTLINE_SCOPES:
+                    yield from self._files(outlines / scope, ".md", key=key)
+        else:
+            suffixes = (".md", ".json") if collection == C.TIMELINES else (".md",)
+            yield from self._files(self.root / collection, *suffixes, key=key)
+
+    def entries(self, collection: C, key: str | None = None, *, parent: str | None = None) -> dict[str, Stored]:
+        entries = {}
+        for path in self._paths(collection, key, parent=parent):
+            try:
+                stored = self._read(collection, path)
+            except FileNotFoundError:
+                # An external editor removed the entry after enumeration.
+                continue
+            key = stored.document.id
+            if key in entries:
+                raise WorkbenchError(409, f"集合中存在重复的资源 ID：{key}。")
+            entries[key] = stored
+        return entries
+
+    def find(self, collection: C, key: str) -> Stored | None:
+        return self.entries(collection, key).get(key)
+
+    def save(self, collection: C, document: Document, previous: Stored | None = None) -> Stored:
+        path = self.location(collection, document)
+        for part in reversed(path.parent.relative_to(self.root).parents):
+            checked(self.root / part, directory=True)
+        if previous is None and collection == C.VOLUMES:
+            path.parent.mkdir(exist_ok=False)
+        checked(path.parent, directory=True)
+        raw = dump(document, path)
+        if previous is None:
+            write_atomic(path, raw)
+        elif path == previous.path:
+            write_atomic(path, raw, expected=previous.disk_version)
+        else:
+            checked(previous.path.parent, directory=True)
+            move_atomic(previous.path, path, raw, expected=previous.disk_version)
+        return self._stored(path, document, raw)
+
+    def delete(self, collection: C, stored: Stored) -> None:
+        path = stored.path
+        checked(path.parent, directory=True)
+        if collection == C.VOLUMES and any(entry != path for entry in path.parent.iterdir()):
+            raise WorkbenchError(409, "分卷目录仍有其他文件，请移走相关文件后再删除分卷。")
+        compare(path, stored.disk_version)
+        path.unlink()
+        if collection == C.VOLUMES:
+            try:
+                path.parent.rmdir()
+            except OSError:
+                # An external editor may have added an unrelated file; never remove it.
+                pass
+
+
+def initialize(root: Path) -> None:
+    from uuid import uuid4
+
+    for name in DIRECTORIES:
+        directory = root / "outlines" / name if name in OUTLINE_SCOPES else root / name
+        directory.mkdir(exist_ok=False)
+    repo = Repository(root)
+    stamp = utcnow()
+    for collection, titles in DEFAULT_CATEGORIES.items():
+        for index, title in enumerate(titles, 1):
+            doc = Document(id=uuid4().hex, title=title, kind="category", order=index * ORDER_STEP,
+                           created_at=stamp, updated_at=stamp)
+            repo.save(collection, doc)

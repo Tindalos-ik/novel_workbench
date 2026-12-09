@@ -1,0 +1,20 @@
+[project]
+name = "novel-workbench-backend"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.32,<1",
+    "pydantic>=2.10,<3",
+    "watchfiles>=1,<2",
+    "PyYAML>=6,<7",
+    "markdown-it-py>=3,<5",
+]
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "httpx2"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"
