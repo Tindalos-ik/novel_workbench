@@ -27,12 +27,12 @@ export function App() {
     if (recentProject) setOpened((previous) => previous[recentProject.id] === recentProject
       ? previous : { ...previous, [recentProject.id]: recentProject })
   }, [recentProject])
-  const module = modules.find((entry) => entry.id === route?.params.module)?.id ?? 'chapters'
-  const [dialog, setDialog] = useState<ProjectMode | 'settings' | null>(null)
+  const module = route?.params.module === 'agent' ? 'agent' : modules.find((entry) => entry.id === route?.params.module)?.id ?? 'chapters'
+  const [dialog, setDialog] = useState<ProjectMode | 'settings' | 'agent-settings' | null>(null)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const busy = recent.isPending || pending
-  const choose = (mode: ProjectMode | 'settings') => { setError(''); setDialog(mode) }
+  const choose = (mode: ProjectMode | 'settings' | 'agent-settings') => { setError(''); setDialog(mode) }
 
   function complete(entry: Project, edit = false) {
     setDialog(null)
@@ -73,7 +73,7 @@ export function App() {
     {project && !recentProject && recent.isSuccess && <div className="workspace-error" role="alert">
       <span>项目目录或配置暂不可读，当前草稿仍保留。</span><button type="button" onClick={() => void recent.refetch()}>重新检查项目</button>
     </div>}
-    {project ? <Workbench key={project.id} project={project} module={module} settings={() => choose('settings')} /> : <main className="welcome">
+    {project ? <Workbench key={project.id} project={project} module={module} settings={agent => choose(agent ? 'agent-settings' : 'settings')} /> : <main className="welcome">
       <div className="welcome-inner">
         <BookOpenText size={34} strokeWidth={1.3} className="welcome-icon" /><h1>开始写作</h1>
         <p>创建小说项目，或从本机打开已有项目。小说内容始终保存在你的项目目录中。</p>
@@ -88,7 +88,7 @@ export function App() {
         </section>
       </div>
     </main>}
-    {dialog === 'settings' && <Settings close={() => setDialog(null)} />}
-    {dialog && dialog !== 'settings' && <ProjectDialog mode={dialog} project={project} close={() => setDialog(null)} complete={(entry) => complete(entry, dialog === 'edit')} />}
+    {(dialog === 'settings' || dialog === 'agent-settings') && <Settings project={project?.id} startAgent={dialog === 'agent-settings'} close={() => setDialog(null)} />}
+    {dialog && dialog !== 'settings' && dialog !== 'agent-settings' && <ProjectDialog mode={dialog} project={project} close={() => setDialog(null)} complete={(entry) => complete(entry, dialog === 'edit')} />}
   </div>
 }

@@ -4,7 +4,12 @@ import type { DocumentRef } from '../../shared/resource'
 import { moduleFor } from './modules'
 import type { ModuleId } from './modules'
 
-export type Tab = DocumentRef & { title: string }
+export type DocumentTab = DocumentRef & { title: string }
+export type AgentTab = { sessionId: string; title: string }
+export type Tab = DocumentTab | AgentTab
+
+export const tabKey = (tab: Tab) => 'sessionId' in tab ? `agent:${tab.sessionId}` : documentKey(tab)
+const tabModule = (tab: Tab) => 'sessionId' in tab ? 'agent' : moduleFor(tab.collection)
 
 interface Tabs {
   tabs: Tab[]
@@ -16,23 +21,29 @@ interface Tabs {
 export const createTabs = () => createStore<Tabs>((set) => ({
   tabs: [], active: {},
   open: (tab) => set(({ tabs, active }) => {
-    const exists = tabs.some((entry) => documentKey(entry) === documentKey(tab))
-    return { tabs: exists ? tabs : [...tabs, tab], active: { ...active, [moduleFor(tab.collection)]: tab } }
+    const key = tabKey(tab)
+    const existing = tabs.find(entry => tabKey(entry) === key)
+    const module = tabModule(tab)
+    if (existing?.title === tab.title && active[module] === existing) return { tabs, active }
+    return {
+      tabs: !existing ? [...tabs, tab] : existing.title === tab.title ? tabs : tabs.map(entry => entry === existing ? tab : entry),
+      active: { ...active, [module]: existing?.title === tab.title ? existing : tab },
+    }
   }),
   close: (tab) => set(({ tabs, active }) => {
-    const id = documentKey(tab)
-    const module = moduleFor(tab.collection)
-    const index = tabs.findIndex((entry) => documentKey(entry) === id)
+    const id = tabKey(tab)
+    const module = tabModule(tab)
+    const index = tabs.findIndex((entry) => tabKey(entry) === id)
     if (index < 0) return { tabs, active }
-    const remaining = tabs.filter((entry) => documentKey(entry) !== id)
+    const remaining = tabs.filter((entry) => tabKey(entry) !== id)
     const current = active[module]
-    if (!current || documentKey(current) !== id) return { tabs: remaining, active }
+    if (!current || tabKey(current) !== id) return { tabs: remaining, active }
     let replacement: Tab | undefined
     for (let i = index + 1; i < tabs.length; i++) {
-      if (moduleFor(tabs[i].collection) === module) { replacement = tabs[i]; break }
+      if (tabModule(tabs[i]) === module) { replacement = tabs[i]; break }
     }
     if (!replacement) for (let i = index - 1; i >= 0; i--) {
-      if (moduleFor(tabs[i].collection) === module) { replacement = tabs[i]; break }
+      if (tabModule(tabs[i]) === module) { replacement = tabs[i]; break }
     }
     return { tabs: remaining, active: { ...active, [module]: replacement } }
   }),

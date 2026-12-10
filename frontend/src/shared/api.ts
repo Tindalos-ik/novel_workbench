@@ -11,11 +11,12 @@ export class ApiError extends Error {
 
 export const explain = (error: unknown) => error instanceof Error ? error.message : '操作失败，请重试。'
 
-async function request<T>(path: string, { project, data, method = 'GET', signal }: {
-  project?: string; data?: object; method?: string; signal?: AbortSignal
+export async function request<T>(path: string, { project, data, method = 'GET', signal, agent, text }: {
+  project?: string; data?: object; method?: string; signal?: AbortSignal; agent?: boolean; text?: boolean
 } = {}): Promise<T> {
-  const headers = new Headers({ Accept: 'application/json' })
+  const headers = new Headers({ Accept: text ? 'text/markdown' : 'application/json' })
   if (project) headers.set('X-Project-Id', project)
+  if (agent) headers.set('X-Workbench-Agent', '1')
   if (data) headers.set('Content-Type', 'application/json')
   let response: Response
   try {
@@ -29,6 +30,7 @@ async function request<T>(path: string, { project, data, method = 'GET', signal 
     throw new ApiError(response.status, typeof payload?.detail === 'string' ? payload.detail : '本地服务请求失败（' + response.status + '）。')
   }
   if (response.status === 204) return undefined as T
+  if (text) return await response.text() as T
   try { return await response.json() as T }
   catch { throw new ApiError(response.status, '本地服务未返回有效数据。') }
 }

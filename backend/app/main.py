@@ -1,4 +1,6 @@
 import re
+import sqlite3
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
@@ -9,6 +11,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.exceptions import HTTPException
 
 from . import events
+from .agents.api import agent_router
+from .agents.runtime import Runtime
 from .errors import WorkbenchError
 from .models import Collection, Identifier, Resource, ResourceCreate, ResourcePatch, Version
 from .projects import Project, ProjectCreate, ProjectOpen, ProjectPatch, Projects, default_state_dir
@@ -27,12 +31,24 @@ def problem(status: int, detail: str, headers: dict[str, str] | None = None) -> 
 
 
 def create_app(state_dir: Path | None = None) -> FastAPI:
-    app = FastAPI(title="小说创作工作台", version="0.1.0", docs_url=None, redoc_url=None)
-    projects = Projects(state_dir or default_state_dir(), initialize)
+    directory = (state_dir or default_state_dir()).resolve()
+    projects = Projects(directory, initialize)
+    agents = Runtime(directory)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        agents.shutting_down = False
+        try:
+            yield
+        finally:
+            await agents.shutdown()
+
+    app = FastAPI(title="小说创作工作台", version="0.1.0", docs_url=None, redoc_url=None, lifespan=lifespan)
+    app.state.agents = agents
     api = APIRouter(prefix="/api/v1")
     app.add_middleware(CORSMiddleware, allow_origins=DEV_ORIGINS,
-                       allow_methods=["GET", "POST", "PATCH", "DELETE"],
-                       allow_headers=["Content-Type", "X-Project-Id"])
+                       allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
+                       allow_headers=["Content-Type", "X-Project-Id", "X-Workbench-Agent", "Last-Event-ID"])
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
@@ -43,7 +59,7 @@ def create_app(state_dir: Path | None = None) -> FastAPI:
         if origin is not None:
             if origin not in DEV_ORIGINS and origin != f"{request.url.scheme}://{host}":
                 return problem(403, "不允许此来源访问本地工作台。")
-        elif request.headers.get("sec-fetch-site") == "cross-site":
+        elif request.headers.get("sec-fetch-site") in ("same-site", "cross-site"):
             return problem(403, "不允许此来源访问本地工作台。")
         return await call_next(request)
 
@@ -52,8 +68,10 @@ def create_app(state_dir: Path | None = None) -> FastAPI:
         return problem(exc.status, exc.detail)
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error(_, exc: RequestValidationError):
+    async def validation_error(request, exc: RequestValidationError):
         location = ".".join(map(str, exc.errors()[0]["loc"][1:]))
+        if request.url.path.startswith("/api/v1/agents/") or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9.-]{0,80}", location):
+            location = ""
         return problem(422, f"请求字段缺失或格式不正确{f'：{location}' if location else '。'}")
 
     @app.exception_handler(HTTPException)
@@ -70,6 +88,10 @@ def create_app(state_dir: Path | None = None) -> FastAPI:
         if isinstance(exc, FileExistsError):
             return problem(409, "同名文件或目录已存在，未覆盖磁盘内容。")
         return problem(500, "无法访问本地磁盘，请检查项目目录、文件占用和剩余空间。")
+
+    @app.exception_handler(sqlite3.Error)
+    async def agent_storage_error(_, _exc):
+        return problem(503, "Agent 本地记录不可用；请检查数据库和状态目录。小说功能不受影响。")
 
     def resources(project_id: str) -> Resources:
         root, _, _ = projects.locate(project_id)
@@ -102,6 +124,8 @@ def create_app(state_dir: Path | None = None) -> FastAPI:
             watched = events.directories(root)
         return StreamingResponse(events.stream(root, watched), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+    api.include_router(agent_router(agents, projects))
 
     @api.get("/{collection}")
     def list_resources(collection: Collection, project_id: ProjectId) -> list[Resource]:

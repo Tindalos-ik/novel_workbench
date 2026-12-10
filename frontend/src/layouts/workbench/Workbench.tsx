@@ -1,9 +1,15 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { CSSProperties } from 'react'
-import { useBlocker, useNavigate } from 'react-router-dom'
+import { useBlocker, useNavigate, useSearchParams } from 'react-router-dom'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Moon, PanelLeftOpen, PanelRightOpen, Settings2, Sun, X } from 'lucide-react'
 import { useStore } from 'zustand'
 import { usePreferences } from '../../app/preferences'
+import { agent, sessionKey, sessionsKey } from '../../features/agent/api'
+import type { Session } from '../../features/agent/api'
+import { AgentSidebar } from '../../features/agent/Sidebar'
+import { AgentChat } from '../../features/agent/Chat'
+import type { Draft } from '../../features/agent/Composer'
 import { MarkdownPane } from '../../features/editor/MarkdownPane'
 import { countWords } from '../../features/editor/words'
 import { explain } from '../../shared/api'
@@ -11,18 +17,24 @@ import { usePrompt } from '../../shared/Prompts'
 import { documentKey, editorId, kindLabel } from '../../shared/resource'
 import type { DocumentRef } from '../../shared/resource'
 import type { Collection, ModuleProps, Project, Resource } from '../../shared/workbench'
-import { moduleFor, modulePath, modules } from './modules'
+import { agentModule, moduleFor, modulePath, modules } from './modules'
 import type { ModuleId } from './modules'
 import { Inspector, PanelHeading, ResizeHandle, StatusBar } from './Panels'
 import { useProjectData } from './projectData'
-import { createTabs } from './tabs'
+import { createTabs, tabKey } from './tabs'
 import type { Tab } from './tabs'
 
 function editBody(resource: Resource) { return resource.kind !== 'category' }
 
-export function Workbench({ project, module, settings }: { project: Project; module: ModuleId; settings: () => void }) {
+const activity = [...modules, agentModule]
+const agentPath = (project: string, sid?: string) => `${modulePath(project, 'agent')}${sid ? `?session=${encodeURIComponent(sid)}` : ''}`
+
+export function Workbench({ project, module, settings }: { project: Project; module: ModuleId; settings: (agent?: boolean) => void }) {
   const navigate = useNavigate()
-  const definition = modules.find((item) => item.id === module)!
+  const [search] = useSearchParams()
+  const client = useQueryClient()
+  const inAgent = module === 'agent'
+  const definition = modules.find((item) => item.id === module) ?? modules[0]
   const prefs = usePreferences()
   const ask = usePrompt()
   const projectData = useProjectData(project.id)
@@ -30,9 +42,16 @@ export function Workbench({ project, module, settings }: { project: Project; mod
   const allDrafts = useStore(drafts.store)
   const [error, setError] = useState('')
   const [session] = useState(createTabs)
+  const [agentDrafts] = useState(() => new Map<string, Draft>())
   const { tabs, active: selection, open: select, close: closeTab } = useStore(session)
-  const selected = selection[module]
-  const activeKey = selected && documentKey(selected)
+  const agentId = inAgent ? search.get('session') ?? '' : ''
+  const agentSession = useQuery({ queryKey: sessionKey(project.id, agentId), queryFn: ({ signal }) => agent.session(project.id, agentId, signal), enabled: !!agentId, retry: false })
+  useEffect(() => {
+    if (agentSession.data) select({ sessionId: agentSession.data.id, title: agentSession.data.title })
+  }, [agentSession.data, select])
+  const chosen = inAgent ? undefined : selection[module]
+  const selected = chosen && !('sessionId' in chosen) ? chosen : undefined
+  const activeKey = agentId ? tabKey({ sessionId: agentId, title: '' }) : selected && documentKey(selected)
   const active = selected ? resources[selected.collection].find((item) => item.id === selected.id) ?? null : null
   const currentDraft = activeKey ? allDrafts[activeKey] : undefined
   const display = active ?? currentDraft?.base ?? null
@@ -85,7 +104,20 @@ export function Workbench({ project, module, settings }: { project: Project; mod
     const target = moduleFor(collection)
     if (target !== module) void navigate(modulePath(project.id, target), { flushSync: true })
   }
+  function openSession(entry: Session) {
+    client.setQueryData(sessionKey(project.id, entry.id), entry)
+    select({ sessionId: entry.id, title: entry.title })
+    if (entry.id !== agentId) void navigate(agentPath(project.id, entry.id))
+  }
+  function closeSession(sid: string) {
+    agentDrafts.delete(sid)
+    closeTab({ sessionId: sid, title: '' })
+    if (agentId !== sid) return
+    const replacement = session.getState().active.agent
+    void navigate(agentPath(project.id, replacement && 'sessionId' in replacement ? replacement.sessionId : undefined), { replace: true })
+  }
   async function close(tab: Tab) {
+    if ('sessionId' in tab) { closeSession(tab.sessionId); return }
     const draft = drafts.get(tab)
     if (draft?.saving) { setError('正在保存正文，请稍后再关闭。'); return }
     if (draft && !await ask({ title: '关闭未保存的文档？', description: '关闭「' + tab.title + '」将丢弃当前草稿。', action: '丢弃并关闭', danger: true })) return
@@ -101,7 +133,7 @@ export function Workbench({ project, module, settings }: { project: Project; mod
       description: (draft ? '本次删除也会丢弃未保存的草稿。' : '这会删除磁盘上的资源，无法撤销。') + '如果其他资源仍引用它，删除会被拒绝。',
       action: '删除', danger: true,
     })) return
-    const tab = tabs.find((entry) => documentKey(entry) === documentKey(ref))
+    const tab = tabs.find((entry) => tabKey(entry) === documentKey(ref))
     await projectData.remove(collection, resource)
     if (tab) closeTab(tab)
   }
@@ -119,7 +151,7 @@ export function Workbench({ project, module, settings }: { project: Project; mod
     else setError('磁盘文件再次改变，请确认最新冲突后重试。')
   }
 
-  const props: ModuleProps = { project, collection: module, resources, active, open, create: projectData.create, update: projectData.update, remove }
+  const props: ModuleProps = { project, collection: definition.id, resources, active, open, create: projectData.create, update: projectData.update, remove }
   const details = display && active && <definition.Details {...props} collection={selected!.collection} key={activeKey} />
   const loading = definition.collections.some((collection) => results[collection].isPending)
   const failures = definition.collections.flatMap((collection) => results[collection].isError ? [results[collection].error] : [])
@@ -129,36 +161,41 @@ export function Workbench({ project, module, settings }: { project: Project; mod
   const inspector = prefs.inspectorOpen && !!display
   const paneStyles = { '--sidebar-width': prefs.sidebar + 'px', '--inspector-width': prefs.inspector + 'px' } as CSSProperties
   const parentId = display?.parent_id
-  const parent = parentId ? (module === 'chapters' ? resources.volumes : resources[module]).find((item) => item.id === parentId) : undefined
+  const parent = parentId ? (module === 'chapters' ? resources.volumes : resources[definition.id]).find((item) => item.id === parentId) : undefined
   const dark = prefs.theme === 'dark' || (prefs.theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
 
   return <>
     <div className="workbench" style={paneStyles}>
       <nav className="activity-bar" aria-label="工作台模块">
-        <div className="activity-group">{modules.map(({ id, label, icon: Icon }) => <button type="button" className={'activity-button' + (module === id ? ' active' : '')}
+        <div className="activity-group">{activity.map(({ id, label, icon: Icon }) => <button type="button" className={'activity-button' + (module === id ? ' active' : '')}
           key={id} title={label} aria-label={label} aria-current={module === id ? 'page' : undefined} onClick={() => {
             if (!prefs.sidebarOpen) prefs.set({ sidebarOpen: true })
-            void navigate(modulePath(project.id, id))
+            const recent = selection.agent
+            void navigate(id === 'agent' ? agentPath(project.id, recent && 'sessionId' in recent ? recent.sessionId : undefined) : modulePath(project.id, id))
           }}><Icon size={20} strokeWidth={1.65} /></button>)}</div>
         <div className="activity-group activity-bottom">
           <button type="button" className="activity-button" aria-label="切换主题" title="切换主题" onClick={() => prefs.set({ theme: dark ? 'light' : 'dark' })}>{dark ? <Sun size={19} /> : <Moon size={19} />}</button>
-          <button type="button" className="activity-button" aria-label="设置" title="设置" onClick={settings}><Settings2 size={20} /></button>
+          <button type="button" className="activity-button" aria-label="设置" title="设置" onClick={() => settings()}><Settings2 size={20} /></button>
         </div>
       </nav>
-      {prefs.sidebarOpen && <><aside className="work-sidebar" aria-label="资源侧边栏">
-        <PanelHeading side="left" title={definition.label} close={() => prefs.set({ sidebarOpen: false })} />
-        <div className="sidebar-scroll">{loading ? <p className="sidebar-empty" role="status">正在读取本地资源…</p>
+      {prefs.sidebarOpen && <><aside className="work-sidebar" aria-label={inAgent ? 'Agent 会话侧边栏' : '资源侧边栏'}>
+        <PanelHeading side="left" title={inAgent ? agentModule.label : definition.label} close={() => prefs.set({ sidebarOpen: false })} />
+        <div className="sidebar-scroll">{inAgent ? <AgentSidebar project={project.id} active={agentId} open={openSession} removed={closeSession} settings={() => settings(true)} />
+          : loading ? <p className="sidebar-empty" role="status">正在读取本地资源…</p>
           : <definition.Sidebar key={module} {...props} wordsFor={wordsFor} />}</div>
       </aside><ResizeHandle side="left" value={prefs.sidebar} update={(sidebar) => prefs.set({ sidebar })} /></>}
-      <main className="work-main" aria-label="文档工作区">
+      <main className="work-main" aria-label={inAgent ? 'Agent 聊天工作区' : '文档工作区'}>
         <div className="tab-bar">
           {!prefs.sidebarOpen && <button type="button" className="icon-button panel-toggle" aria-label="展开资源侧边栏" title="展开资源侧边栏" onClick={() => prefs.set({ sidebarOpen: true })}><PanelLeftOpen size={17} /></button>}
           <nav className="tabs-scroll" aria-label="已打开的文档">
             {tabs.map((tab) => {
-              const key = documentKey(tab)
-              const title = resources[tab.collection].find((item) => item.id === tab.id)?.title ?? allDrafts[key]?.base.title ?? tab.title
+              const key = tabKey(tab)
+              const title = 'sessionId' in tab ? tab.title : resources[tab.collection].find((item) => item.id === tab.id)?.title ?? allDrafts[key]?.base.title ?? tab.title
               return <div key={key} className={'document-tab' + (key === activeKey ? ' current' : '')}>
-                <button type="button" className="tab-label" title={title} aria-current={key === activeKey ? 'page' : undefined} onClick={() => open(tab.collection, tab.id)}>
+                <button type="button" className="tab-label" title={title} aria-current={key === activeKey ? 'page' : undefined} onClick={() => {
+                  if ('sessionId' in tab) { select(tab); void navigate(agentPath(project.id, tab.sessionId)) }
+                  else open(tab.collection, tab.id)
+                }}>
                   {allDrafts[key] && <span title="未保存" aria-label="未保存" className="unsaved-dot" />}{title}
                 </button>
                 <button type="button" className="icon-button tab-close" aria-label={'关闭：' + title} onClick={() => void close({ ...tab, title })}><X size={14} /></button>
@@ -168,16 +205,24 @@ export function Workbench({ project, module, settings }: { project: Project; mod
           {display && !inspector && <button type="button" className="icon-button panel-toggle" aria-label="展开文档属性" title="展开文档属性" onClick={() => prefs.set({ inspectorOpen: true })}><PanelRightOpen size={17} /></button>}
         </div>
         {error && <div className="workspace-error" role="alert">{error}<button className="icon-button" aria-label="关闭错误提示" onClick={() => setError('')}><X size={16} /></button></div>}
-        {failures.length > 0 && <div className="workspace-error" role="alert"><span>{explain(failures[0])}</span><button type="button" onClick={() => void invalidate()}>重新读取</button></div>}
+        {!inAgent && failures.length > 0 && <div className="workspace-error" role="alert"><span>{explain(failures[0])}</span><button type="button" onClick={() => void invalidate()}>重新读取</button></div>}
+        {inAgent && (agentSession.data ? <AgentChat key={agentId} session={agentSession.data} onSession={entry => {
+          client.setQueryData(sessionKey(project.id, entry.id), entry)
+          void client.invalidateQueries({ queryKey: sessionsKey(project.id) })
+        }} openSession={openSession} openDocument={open} draftCache={agentDrafts} />
+          : <div className="workspace-empty"><agentModule.icon size={30} strokeWidth={1.3} /><h1>{agentId ? 'Agent 会话' : 'Agent 工作区'}</h1>
+            {agentSession.isError ? <p role="alert">{explain(agentSession.error)} <button type="button" onClick={() => void agentSession.refetch()}>重新读取会话</button></p>
+              : <p>{agentId ? '正在读取会话…' : '从左侧新建或选择会话，与文档共享这一工作区。'}</p>}</div>)}
         {display && <header className="document-heading"><span>{kindLabel[display.kind]}</span><h1>{display.title}</h1></header>}
         {display && !definition.split && details}
-        <div className={'document-area' + (definition.split && active ? ' with-details' : '')}>
+        <div hidden={inAgent} className={'document-area' + (definition.split && active ? ' with-details' : '')}>
           <div className="editor-stack" hidden={!!display && !editBody(display)}>
             {!display && <div className="workspace-empty">
               <definition.icon size={30} strokeWidth={1.3} /><h1>{selected ? '无法读取此文档' : definition.label}</h1>
               <p>{selected ? '文档可能已从磁盘删除，或资源仍在读取。' : '在左侧选择或新建资源以开始。'}</p>
             </div>}
             {tabs.map((tab) => {
+              if ('sessionId' in tab) return null
               const key = documentKey(tab)
               const draft = allDrafts[key]
               const resource = resources[tab.collection].find((item) => item.id === tab.id) ?? draft?.base
