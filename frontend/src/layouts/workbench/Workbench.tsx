@@ -212,7 +212,7 @@ export function Workbench({ project, module, settings }: { project: Project; mod
         }} openSession={openSession} openDocument={open} draftCache={agentDrafts} />
           : <div className="workspace-empty"><agentModule.icon size={30} strokeWidth={1.3} /><h1>{agentId ? 'Agent 会话' : 'Agent 工作区'}</h1>
             {agentSession.isError ? <p role="alert">{explain(agentSession.error)} <button type="button" onClick={() => void agentSession.refetch()}>重新读取会话</button></p>
-              : <p>{agentId ? '正在读取会话…' : '从左侧新建或选择会话，与文档共享这一工作区。'}</p>}</div>)}
+              : <p>{agentId ? '正在读取会话…' : '从左侧新建或选择会话。'}</p>}</div>)}
         {display && <header className="document-heading"><span>{kindLabel[display.kind]}</span><h1>{display.title}</h1></header>}
         {display && !definition.split && details}
         <div hidden={inAgent} className={'document-area' + (definition.split && active ? ' with-details' : '')}>

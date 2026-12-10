@@ -133,7 +133,7 @@ export function InstructionsEditor({ project, provider, close }: { project: stri
     onSuccess: result => { client.setQueryData(key, result); setDraft(null) } })
   const over = !!draft && new TextEncoder().encode(draft.text).byteLength > 24_000
   async function reload() {
-    if (draft && !await ask({ title: '丢弃未保存的指令草稿？', description: '将重新读取磁盘版本，不会覆盖文件。', action: '读取磁盘', danger: true })) return
+    if (draft && !await ask({ title: '丢弃未保存的指令草稿？', description: '重新读取磁盘上的指令文件。', action: '读取磁盘', danger: true })) return
     const result = await query.refetch()
     if (result.isSuccess) { save.reset(); setDraft(null) }
   }
@@ -146,7 +146,7 @@ export function InstructionsEditor({ project, provider, close }: { project: stri
   return <Modal title={`${providerName(provider)} 项目指令`} close={() => {
     if (!draft) close()
     else void ask({ title: '丢弃未保存的指令草稿？', action: '丢弃并关闭', danger: true }).then(ok => { if (ok) close() })
-  }} busy={save.isPending} description="只编辑当前项目的原生指令文件。不会自动创建、覆盖或强制 CLI 重新加载。">
+  }} busy={save.isPending} description="编辑当前项目的指令文件。">
     <div className="dialog-form">
       {query.isPending && <p role="status">正在读取指令…</p>}
       {query.isError && <p className="error-text" role="alert">{explain(query.error)}</p>}
@@ -154,8 +154,8 @@ export function InstructionsEditor({ project, provider, close }: { project: stri
         <label>指令内容<textarea rows={10} spellCheck={false} readOnly={save.isPending} value={draft?.text ?? query.data.text}
           onChange={event => setDraft({ text: event.target.value, version: draft ? draft.version : query.data.version })} /></label></>}
       {over && <p className="error-text" role="alert">指令最多 24,000 字节（UTF-8）。</p>}
-      {save.isError && <p className="error-text" role="alert">{explain(save.error)} 草稿仍保留。</p>}
-      {save.isSuccess && !draft && <p role="status">已保存到磁盘；实际加载时机由 CLI 决定。</p>}
+      {save.isError && <p className="error-text" role="alert">{explain(save.error)}</p>}
+      {save.isSuccess && !draft && <p role="status">已保存到磁盘</p>}
       <div className="dialog-actions"><button type="button" disabled={save.isPending} onClick={() => void reload()}>重新读取磁盘</button>
         <button type="button" className="primary-button" disabled={!draft || over || save.isPending} onClick={() => draft && save.mutate(draft)}>保存项目指令</button></div>
     </div>

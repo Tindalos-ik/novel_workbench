@@ -23,7 +23,7 @@ function SessionDialog({ project, initial, close, saved }: { project: string; in
   const submit = useMutation({ mutationFn: (data: { title: string; group: string }) => initial
     ? agent.patch(project, initial.id, data)
     : agent.create(project, { provider: id!, title: data.title || undefined, group: data.group || undefined }), onSuccess: saved })
-  return <Modal title={initial ? '重命名与分组' : '新建 Agent 会话'} close={close} busy={submit.isPending} description={initial ? '修改工作台的名称与分组。' : '只创建会话记录；发送消息后才运行原生 Agent。'}>
+  return <Modal title={initial ? '重命名与分组' : '新建 Agent 会话'} close={close} busy={submit.isPending} description={initial ? '修改会话名称与分组。' : '选择 Agent 并创建新会话。'}>
     <form className="dialog-form" onSubmit={event => {
       event.preventDefault()
       if (!id || submit.isPending) return
@@ -35,7 +35,7 @@ function SessionDialog({ project, initial, close, saved }: { project: string; in
         {providers.data?.map(item => <option key={item.id} value={item.id} disabled={!item.available}>{providerName(item.id)}{item.available ? '' : '（不可用）'}</option>)}
       </select></label>}
       {providers.isError && <p role="alert" className="error-text">{explain(providers.error)}</p>}
-      {!initial && defaultUnavailable && <p role="status">默认 Agent（{providerName(defaultId)}）不可用，请明确选择其他适配器。</p>}
+      {!initial && defaultUnavailable && <p role="status">默认 Agent（{providerName(defaultId)}）不可用，请选择其他适配器。</p>}
       {!initial && preferences.isError && <p role="alert" className="error-text">无法读取默认 Agent。{explain(preferences.error)}</p>}
       <label>会话名称<input name="title" defaultValue={initial?.title} placeholder="未命名会话" required={!!initial} pattern={initial ? '.*\\S.*' : undefined} maxLength={120} autoFocus /></label>
       <label>分组<input name="group" defaultValue={initial?.group ?? ''} placeholder="未分组" maxLength={80} /></label>
@@ -82,7 +82,7 @@ export function AgentSidebar({ project, active, open, removed, settings }: {
     void client.invalidateQueries({ queryKey: sessionsKey(project) })
   } })
   async function remove(entry: Session) {
-    if (await ask({ title: `删除「${entry.title}」？`, description: '将关闭会话进程并删除工作台记录，不删除 CLI 的原生历史或小说文件。', action: '删除会话', danger: true })) mutation.mutate({ entry, remove: true })
+    if (await ask({ title: `删除「${entry.title}」？`, description: '关闭进程并删除此会话记录。', action: '删除会话', danger: true })) mutation.mutate({ entry, remove: true })
   }
   return <div className="agent-sidebar-content">
     <div className="agent-sidebar-actions"><button type="button" className="compact-button" onClick={() => setEdit('new')}><Plus size={15} /> 新建会话</button>

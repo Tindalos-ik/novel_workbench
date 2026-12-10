@@ -33,8 +33,8 @@ function ApprovalForm({ approval, project, sid, open }: { approval: Approval; pr
     {approval.resource && <button type="button" className="agent-link" onClick={() => open(approval.resource!)}>{approval.resource.path}</button>}
     <div className="agent-toolbar">{approval.options.map(option => <button type="button" key={option.id}
       disabled={choice.isPending || choice.isSuccess || expires <= clock} onClick={() => choice.mutate(option.id)}>{option.label}</button>)}</div>
-    {expires <= clock ? <p className="muted">审批已到期，等待服务确认。</p> : approval.expiresAt && <small>截止 {new Date(approval.expiresAt).toLocaleTimeString()}</small>}
-    {choice.isSuccess && <p role="status">已发送选择，等待原生确认…</p>}
+    {expires <= clock ? <p className="muted">审批已过期</p> : approval.expiresAt && <small>截止 {new Date(approval.expiresAt).toLocaleTimeString()}</small>}
+    {choice.isSuccess && <p role="status">已提交选择…</p>}
     {choice.isError && <p role="alert" className="error-text">{explain(choice.error)}</p>}
   </div>
 }
@@ -122,14 +122,14 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
       if (op.text !== undefined) draftCache.set(result.id, { ...emptyDraft, text: op.text })
       if (op.regenerate && op.text !== undefined) {
         try { await agent.message(project, result.id, { text: op.text }); draftCache.delete(result.id) }
-        catch (failure) { throw new Error(`原生分支已创建，但未能再次发送：${explain(failure)}`) }
+        catch (failure) { throw new Error(`分支已创建，发送失败：${explain(failure)}`) }
       }
       openSession(result)
       return
     }
     const { result } = await agent.action<{ skipped?: boolean } | null>(project, sid, op.kind, op.text === undefined ? {} : { text: op.text })
-    if (op.kind === 'compact') setFeedback(result?.skipped ? '原生压缩未执行。' : '原生压缩操作已返回；结果见执行记录。')
-    else { saveDraft(emptyDraft); setFeedback(op.kind === 'queue' ? '已向原生队列提交。' : '已向活动回合追加指令。') }
+    if (op.kind === 'compact') setFeedback(result?.skipped ? '当前会话较短，无需压缩。' : '上下文压缩完成。')
+    else { saveDraft(emptyDraft); setFeedback(op.kind === 'queue' ? '已加入队列。' : '已追加到当前轮。') }
   }, onMutate: () => { setError(''); setFeedback('') }, onSettled: invalidate, onError: showError })
   const download = useMutation({ mutationFn: () => agent.export(project, sid), onError: showError, onSuccess: data => {
     const url = URL.createObjectURL(new Blob([data], { type: 'text/markdown;charset=utf-8' }))
@@ -144,9 +144,8 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
   const currentTasks = view.tasks
   const editableTask = (taskId: string | null) => !!taskId && taskFinished(currentTasks.get(taskId))
   function draftForBranch(row: Extract<Row, { type: 'user' }>, regenerate: boolean) {
-    const description = '从此消息之前创建原生分支，原会话不变，已经发生的文件修改不会回滚。引用和附件须重新选择。'
-    void ask(regenerate ? { title: '从此处再生成？', description: `${description} 会向新分支发送一次原始文本。`, action: '创建分支并发送' }
-      : { title: '编辑历史消息', description, field: { label: '新分支中的输入', initial: row.text }, action: '创建分支' }).then(answer => {
+    void ask(regenerate ? { title: '从此处再生成？', description: '从这条消息之前创建新分支并重新发送。', action: '创建分支并发送' }
+      : { title: '编辑历史消息', description: '从这条消息之前创建新分支，原会话保持不变。', field: { label: '新分支中的输入', initial: row.text }, action: '创建分支' }).then(answer => {
       if (answer) action.mutate({ kind: 'fork', before: row.taskId!, text: typeof answer === 'string' ? answer : row.text, regenerate })
     })
   }
@@ -158,7 +157,7 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
     scrollAnchor.current = { key: first?.dataset.eventSeq, top: first?.getBoundingClientRect().top ?? 0, height: box.scrollHeight }
   }
   function copy(text: string) {
-    void navigator.clipboard.writeText(text).then(() => setFeedback('已复制 Markdown 文本。')).catch(showError)
+    void navigator.clipboard.writeText(text).then(() => setFeedback('已复制')).catch(showError)
   }
   function fileLink(ref?: FileReference) {
     if (!ref) return null
@@ -179,14 +178,14 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
       <AgentMarkdown text={row.text} project={project} cwd={session.cwd} open={openRef} error={showError} />
       <button type="button" className="compact-button" onClick={() => copy(row.text)}><Copy size={13} /> 复制回应</button>
     </section> : null
-    if (row.type === 'summary') return row.text && <details className="agent-trace"><summary>公开思考摘要</summary>
+    if (row.type === 'summary') return row.text && <details className="agent-trace"><summary>思考摘要</summary>
       <AgentMarkdown text={row.text} project={project} cwd={session.cwd} open={openRef} error={showError} /></details>
     if (row.type === 'tool') return <details className="agent-trace"><summary>工具 · {row.label}{row.failed ? ' · 失败' : row.status ? ` · ${row.status}` : ''}</summary>
       {fileLink(row.resource)}<RawResult label="参数" value={row.args} /><RawResult label="结果" value={row.result} /></details>
-    if (row.type === 'approval') return <details className="agent-trace"><summary>审批 · {row.outcome ?? (history.approvals.has(row.request.requestId) ? '等待选择' : '无有效请求')}</summary>
+    if (row.type === 'approval') return <details className="agent-trace"><summary>审批 · {row.outcome ?? (history.approvals.has(row.request.requestId) ? '等待选择' : '已结束')}</summary>
       <p>{row.request.description}</p>{fileLink(row.request.resource)}</details>
     if (row.type === 'file') return <details className="agent-trace"><summary>文件记录 · {row.operation ?? '变化'} · {row.path}</summary>
-      <p className="muted">原生通知不证明所有磁盘修改的归因。</p>{fileLink(row.resource)}<RawResult label="变更" value={row.diff} /></details>
+      {fileLink(row.resource)}<RawResult label="变更" value={row.diff} /></details>
     if (row.type === 'task') {
       const data = row.taskId ? view.taskUsage.get(row.taskId) : undefined
       const input = view.inputs.get(row.task.id)
@@ -195,7 +194,7 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
         {row.task.error && <p className="error-text">{row.task.error}</p>}
         <TokenCounts title="本轮 Token" values={data?.turn} />
         {row.task.status === 'failed' && !inProgress && !session.archived && input?.type === 'user' && <button type="button" onClick={() => {
-          saveDraft({ ...emptyDraft, text: input.text }); setFeedback('已载入上次输入，请重新选择引用和附件后手动发送。')
+          saveDraft({ ...emptyDraft, text: input.text }); setFeedback('已填入上次输入，可直接编辑后发送。')
         }}>手动重试</button>}
       </details>
     }
@@ -224,22 +223,22 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
     }}><div className="agent-thread-body">
       {history.hasEarlier && <button type="button" className="agent-more" disabled={history.loadingEarlier} onClick={() => void history.loadEarlier(rememberAnchor)}>加载更早记录</button>}
       {history.connection === 'loading' && <p role="status">正在读取会话历史…</p>}
-      {history.connection !== 'loading' && !view.rows.length && <div className="agent-thread-empty"><strong>尚无公开对话</strong><p>发送首条消息后，原生 Agent 的回应和执行记录会显示在这里。</p></div>}
+      {history.connection !== 'loading' && !view.rows.length && <div className="agent-thread-empty"><strong>开始对话</strong><p>发送消息后，Agent 的回复和执行记录会显示在这里。</p></div>}
       {view.rows.map(row => <div key={row.seq} data-event-seq={row.seq}>{renderRow(row)}</div>)}
-      {inProgress && <p className="muted" role="status">{session.status === 'waiting_approval' ? '正在等待用户审批。' : '任务进行中；切换文档不会停止任务。'}</p>}
+      {inProgress && <p className="muted" role="status">{session.status === 'waiting_approval' ? '等待审批…' : '正在生成…'}</p>}
     </div></div>
     {!anchored && <button type="button" className="agent-scroll-end" onClick={jump}><ArrowDown size={15} /> 查看最新</button>}
     <div className="agent-bottom">
       {approvals.map(approval => <ApprovalForm key={approval.requestId} approval={approval} project={project} sid={sid} open={openRef} />)}
-      {view.queue && view.queue.length > 0 && <details className="agent-detail"><summary>原生待发队列（{view.queue.length}）</summary><ol>{view.queue.map((item, i) => <li key={item.id ?? i}>{item.text}</li>)}</ol></details>}
+      {view.queue && view.queue.length > 0 && <details className="agent-detail"><summary>待发队列（{view.queue.length}）</summary><ol>{view.queue.map((item, i) => <li key={item.id ?? i}>{item.text}</li>)}</ol></details>}
       <div className="agent-toolbar agent-run-controls">
         {provider?.capabilities.interrupt && <button type="button" className="compact-button" disabled={!inProgress || control.isPending} onClick={() => control.mutate('stop')}><Square size={14} /> 停止任务</button>}
         <button type="button" className="compact-button" disabled={(!session.connected && !inProgress) || control.isPending} onClick={() => {
-          void ask({ title: '关闭原生进程？', description: '取消尚未完成的任务。保留会话、已有记录和原生映射，不撤销文件变化。', action: '关闭进程', danger: true }).then(ok => { if (ok) control.mutate('close') })
+          void ask({ title: '关闭原生进程？', description: '停止当前进程，保留会话与聊天记录。', action: '关闭进程', danger: true }).then(ok => { if (ok) control.mutate('close') })
         }}>关闭进程</button>
         {provider?.capabilities.resume && <button type="button" className="compact-button" disabled={!session.hasNativeSession || session.connected || busy || inProgress || session.archived} onClick={() => control.mutate('resume')}>恢复会话</button>}
         {capability('fork') && <button type="button" className="compact-button" disabled={!session.hasNativeSession || busy || inProgress || session.archived} onClick={() => {
-          void ask({ title: '创建原生分支？', description: '从当前原生历史创建独立会话。原会话和磁盘文件不会回滚。', action: '创建分支' }).then(ok => { if (ok) action.mutate({ kind: 'fork' }) })
+          void ask({ title: '创建分支？', description: '从当前进度复制一个新会话，原会话保持不变。', action: '创建分支' }).then(ok => { if (ok) action.mutate({ kind: 'fork' }) })
         }}><GitBranch size={14} /> 从当前分支</button>}
         {capability('compact') && <button type="button" className="compact-button" disabled={!session.hasNativeSession || busy || inProgress || session.archived} onClick={() => action.mutate({ kind: 'compact' })}>压缩上下文</button>}
       </div>
@@ -252,10 +251,10 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
           {inProgress && capability('steer') && <button type="button" disabled={!onlyText || busy} onClick={() => action.mutate({ kind: 'steer', text: draft.text })}>追加到本轮</button>}
           <button type="submit" className="primary-button agent-send" disabled={!hasInput || !provider?.available || busy || inProgress || !filesAllowed}><Send size={14} /> 发送</button>
         </Composer>
-        {provider && !provider.available && <p className="muted">原生 Agent 不可用。可继续阅读、复制或导出已有历史。</p>}
+        {provider && !provider.available && <p className="muted">当前 Agent 不可用，请在设置中检查。</p>}
       </form>}
     </div>
-    {dialog === 'config' && provider && <Modal title="会话模型与其他设置" close={() => setDialog(null)} description="配置会话目标值；当前原生模型和本轮实际值可能不同。">
+    {dialog === 'config' && provider && <Modal title="会话模型与其他设置" close={() => setDialog(null)} description="配置当前会话的模型与思考参数。">
       <ConfigEditor project={project} provider={provider} scope="session" target={sid} liveFields={native?.fields} />
     </Modal>}
     {dialog === 'instructions' && <InstructionsEditor project={project} provider={session.provider} close={() => setDialog(null)} />}

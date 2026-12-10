@@ -74,7 +74,6 @@ export function ConfigEditor({ project, target, scope, provider, liveFields }: {
     <fieldset disabled={save.isPending} className="agent-settings-stack">
       {!!modelField && project && provider.available && <div className="agent-toolbar">
         <button type="button" disabled={models.isFetching} onClick={() => void models.refetch()}>读取模型目录</button>
-        <small>读取原生目录，不发送生成请求。</small>
       </div>}
       {models.isError && <p className="error-text" role="alert">{explain(models.error)}</p>}
       {!visibleFields.length && <p className="muted">此适配器未声明可配置字段。</p>}
@@ -82,7 +81,7 @@ export function ConfigEditor({ project, target, scope, provider, liveFields }: {
       {hasAdvanced && <details className="agent-detail"><summary>高级配置与安全参数</summary><div className="agent-settings-stack">
         {visibleFields.filter(field => field.advanced ?? !(mainField.test(field.id) || isEffortField(field))).map(renderField)}
       </div></details>}
-      <p className="muted">优先级：原生默认 → 全局 → 项目 → 会话。不会改写 CLI 全局配置或进行中的回合。</p>
+      <p className="muted">优先级：默认 → 全局 → 项目 → 会话。</p>
       <div className="agent-toolbar">
         <button type="submit" className="primary-button" disabled={!draft}>保存{scopeLabel[scope]}配置</button>
         <button type="button" disabled={!Object.keys(values).length && !draft} onClick={() => save.mutate({})}>恢复{scopeLabel[scope]}默认</button>
@@ -108,8 +107,8 @@ function Installation({ provider }: { provider: Provider }) {
   const result = connection ?? provider.connection
   const installation = provider.available ? '可用' : provider.adapterAvailable ? '不可用' : '适配器未提供'
   async function change(op: 'set' | 'auto') {
-    if (await ask({ title: op === 'set' ? '信任此本机可执行程序？' : '恢复自动发现？', action: op === 'set' ? '信任并保存路径' : '恢复自动发现',
-      description: op === 'set' ? '仅选择你信任的原生可执行程序。版本重检和连接测试会执行它。' : '删除手动配置，使用工作台的原生程序发现规则。' })) process.mutate(op)
+    if (await ask({ title: op === 'set' ? '保存安装路径？' : '恢复自动发现？', action: op === 'set' ? '保存路径' : '恢复自动发现',
+      description: op === 'set' ? '将使用此可执行文件启动 Agent。' : '清除手动路径，改回自动发现。' })) process.mutate(op)
   }
   return <section aria-label="Agent 安装与能力" className="agent-install agent-settings-stack">
     <dl className="agent-facts"><dt>安装状态</dt><dd>{installation} · {checkLabels[provider.probeStatus] ?? provider.probeStatus}</dd>
@@ -124,7 +123,6 @@ function Installation({ provider }: { provider: Provider }) {
         <button type="button" disabled={!provider.available} onClick={() => process.mutate('connect')}>测试连接</button>
       </div>
     </fieldset>
-    <small>连接测试只做原生握手，不验证模型生成。</small>
     {process.isPending && <p role="status">正在检查本机程序…</p>}
     {process.isError && <p role="alert" className="error-text">{explain(process.error)}</p>}
     <details className="agent-detail"><summary>已声明能力</summary><dl className="agent-facts">
@@ -151,7 +149,7 @@ function DefaultProvider({ project, providers }: { project?: string; providers: 
         <option value="">{project ? '继承全局默认' : '不预选'}</option>
         {providers.map(provider => <option key={provider.id} value={provider.id}>{providerName(provider.id)}{provider.available ? '' : '（当前不可用）'}</option>)}
       </select></label>
-      <p className="muted">当前有效：{effective ? providerName(effective) : '未设置'}{effective && !providers.some(p => p.id === effective && p.available) && '（当前不可用）'}。只影响新建会话。</p>
+      <p className="muted">当前有效：{effective ? providerName(effective) : '未设置'}{effective && !providers.some(p => p.id === effective && p.available) && '（不可用）'}</p>
       <div className="agent-toolbar"><button type="submit" disabled={draft === undefined || save.isPending}>保存默认 Agent</button>
         <button type="button" disabled={!preferences.data.defaultProvider || save.isPending} onClick={() => save.mutate(null)}>恢复默认 Agent</button></div>
     </> : preferences.isError ? <p role="alert" className="error-text">{explain(preferences.error)}</p> : <p role="status">正在读取默认 Agent…</p>}
