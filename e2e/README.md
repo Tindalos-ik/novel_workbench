@@ -1,6 +1,12 @@
-# Novel Workbench 浏览器验收
+# 浏览器端到端测试（E2E）
 
-要求：Node.js 22.13+（Agent 测试夹具使用无需额外标志的 `node:sqlite`）、npm、uv/Python 3.11+。在仓库根目录执行（Windows PowerShell、Bash 均可）：
+基于 Playwright（Chromium）对完整前后端流程进行自动化测试。
+
+## 安装与运行
+
+环境要求：Node.js 22.13+（Agent 用例使用内置 `node:sqlite`）、npm、Python 3.11+、uv。
+
+在仓库根目录执行：
 
 ```sh
 uv sync --project backend --locked
@@ -11,38 +17,46 @@ npm --prefix e2e run check
 npm --prefix e2e test
 ```
 
-Linux CI 缺 Chromium 系统库时，从 `e2e/` 执行 `npx playwright install --with-deps chromium`。默认使用 `backend/.venv` 的 Python；后端依赖在其他虚拟环境时，设置 `E2E_PYTHON` 为该环境解释器的绝对路径。测试为各用例单独设置 `NOVEL_WORKBENCH_STATE_DIR`，不复用日常工作台状态。
+Linux 如缺少 Chromium 系统依赖，可在 `e2e/` 下执行 `npx playwright install --with-deps chromium`。若后端虚拟环境不在 `backend/.venv`，可通过 `E2E_PYTHON` 指定解释器绝对路径。
 
-按标题筛选场景，或显示真实浏览器窗口：
+常用筛选命令：
 
 ```sh
+# 按用例标题筛选
 npm --prefix e2e test -- -g '外部修改'
+
+# 有界面模式运行
 npm --prefix e2e run test:headed -- -g '拖拽'
 ```
 
-测试自行启动 Vite 和 FastAPI，绑定 `127.0.0.1` 动态端口；无需先启动应用，也不会复用正在运行的工作台。每个场景拥有临时小说目录、应用状态目录和浏览器上下文，结束后清理。重启场景复用自己的小说和应用状态目录，但不复用浏览器上下文。业务操作走真实浏览器 UI；磁盘读取用于独立验证持久化，只有外部编辑场景会从浏览器之外修改已创建的临时手稿。
-Vite 不启用开发热更新，防止工作区代码变动中断场景；应用自身的小说项目文件监听保持开启。
+## 运行机制
 
-## V1 与 Agent 回归（不调用模型）
+- 每个用例通过 `e2e/fixtures/application.ts` 自动在独立临时目录下启动 Uvicorn 和 Vite（绑定 `127.0.0.1` 随机端口），并分配独立的 `NOVEL_WORKBENCH_STATE_DIR` 和浏览器上下文，结束后自动清理。
+- 前端由 `e2e/fixtures/vite.mjs` 以中间件模式启动并关闭 HMR，复用 `frontend/vite.config.ts` 的 `/api/v1` 代理配置。
+- 重启类用例复用同一临时项目目录、状态目录与端口重新拉起前后端进程，验证持久化恢复。
 
-```sh
-npm --prefix e2e test -- projects.spec.ts chapters.spec.ts ordering.spec.ts catalogues.spec.ts relations.spec.ts
-npm --prefix e2e test -- agent-workbench.spec.ts
-```
+## 测试覆盖
 
-五个原始 V1 文件覆盖项目和主题、章节与保存冲突、分卷排序和三级大纲、世界观及语料、人物/时间线/伏笔。Agent 默认回归也使用真实 Chromium、Vite 和 FastAPI；测试为临时 SQLite 写入确定性的历史和过期审批夹具，并模拟一次网络断开，不用模拟 API 响应，也不把夹具当作真实模型证据。普通回归不要设置 `WORKBENCH_AGENT_E2E_LIVE`；没有可用 CLI 时仍检查设置，不尝试生成。
+默认运行的 6 个回归文件（不调用外部模型）：
 
-## 可选：真实 OMP smoke
+| 文件 | 覆盖场景 |
+| --- | --- |
+| `projects.spec.ts` | 项目创建、路径校验、信息编辑、项目切换、主题切换与重载持久化 |
+| `chapters.spec.ts` | 卷章 CRUD、自动保存、字数统计、预览、重启恢复、外部修改刷新与草稿冲突处理 |
+| `ordering.spec.ts` | 卷内拖拽排序、跨卷拖拽、分卷排序、三级大纲与卷章双向跳转 |
+| `catalogues.spec.ts` | 世界观默认分类与多级树管理；语料库创建、`.md`/`.txt` 导入、搜索与复制 |
+| `relations.spec.ts` | 人物关系（重命名保持关联）、时间线独立浮点排序与当前剧情点、伏笔状态与章节筛选 |
+| `agent-workbench.spec.ts` | Agent 历史分页、过期审批处理、安全 Markdown/KaTeX 渲染、SSE 断线续接、受管文件跳转与草稿冲突、导出 Markdown、`@` 引用、项目指令编辑、默认配置继承与会话管理 |
 
-需要本机已安装并原生登录的 OMP，以及 `openai-codex/gpt-6.2-sol` 的使用权限。本测试会发两次真实提示，可能消耗额度；只在临时小说与工作台状态中运行，不安装 CLI、不改登录、不重试额度错误。Windows 默认尝试 `%USERPROFILE%\.omp-bin\omp.exe`，也可让已安装的原生程序由 PATH 发现。使用替代安装路径时，让启动测试的进程能发现该原生 CLI。
+## 可选：真实 OMP 联调用例
 
-Bash：
+本机已安装并登录 OMP CLI 且具备 `openai-codex/gpt-6.2-sol` 权限时，可开启以下两条真实模型用例：
+
+1. **流式回复与审批拒绝**（`agent-workbench.spec.ts`）：
 
 ```sh
 WORKBENCH_AGENT_E2E_LIVE=1 npm --prefix e2e test -- agent-workbench.spec.ts -g 'Agent live'
 ```
-
-PowerShell：
 
 ```powershell
 $env:WORKBENCH_AGENT_E2E_LIVE = '1'
@@ -50,8 +64,22 @@ try { npm --prefix e2e test -- agent-workbench.spec.ts -g 'Agent live' }
 finally { Remove-Item Env:WORKBENCH_AGENT_E2E_LIVE }
 ```
 
-此用例核对真实增量和成功回合、受管文件链接、切换/关闭标签不停止任务，以及位于最新页之外的真实审批在刷新后仍可拒绝且不会写盘。为造成分页边界，仅在 SQLite 加入合成通知；审批和生成都来自原生 CLI。它不验收 Codex 或 Antigravity 的模型生成。另见 [后端真实 smoke 与环境变量](../docs/development.md#可选原生-smoke) 和 [Agent 验收边界](../docs/agent-v2-plan.md)。
+2. **授权编辑章节与草稿冲突联动**（`agent-managed-edit.spec.ts`）：
 
-单独复验「批准一次 edit → 受管文件跳转 → 草稿冲突 → 手动重载」：`WORKBENCH_AGENT_E2E_EDIT_LIVE=1 npm --prefix e2e test -- agent-managed-edit.spec.ts --retries=0`。PowerShell 请先设 `$env:WORKBENCH_AGENT_E2E_EDIT_LIVE='1'`，测试后删除该变量。这是另一个会调用真实模型的场景，只授权修改一次临时小说的一章，不使用会话级授权。
+```sh
+WORKBENCH_AGENT_E2E_EDIT_LIVE=1 npm --prefix e2e test -- agent-managed-edit.spec.ts --retries=0
+```
 
-失败产物：`e2e/test-results/` 中的截图和 `trace.zip`，以及 `e2e/playwright-report/` 中的报告。在 `e2e/` 执行 `npx playwright show-report` 查看报告。
+```powershell
+$env:WORKBENCH_AGENT_E2E_EDIT_LIVE = '1'
+try { npm --prefix e2e test -- agent-managed-edit.spec.ts --retries=0 }
+finally { Remove-Item Env:WORKBENCH_AGENT_E2E_EDIT_LIVE }
+```
+
+## 失败排查
+
+失败时的截图和 `trace.zip` 保存在 `e2e/test-results/`，HTML 报告在 `e2e/playwright-report/`。查看报告：
+
+```sh
+npm --prefix e2e exec -- playwright show-report
+```
