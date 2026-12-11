@@ -377,6 +377,18 @@ def test_resources_jump_attachments_and_versioned_native_instructions(workbench)
     w.call('GET', '/instructions/agy', project=w.other, status=403)
 
 
+def test_chat_keeps_text_and_http_request_body_limits(workbench):
+    w = workbench
+    path = w.new()
+    allowed = 'x' * 24_000
+    w.settled(path, w.send(path, allowed))
+    assert w.agent.sent == [(allowed, [])]
+    w.call('POST', path + '/messages', {'text': allowed + 'x'}, status=422)
+    rejected = w.call('POST', path + '/messages', {'text': 'x' * (6 * 1024**2)}, status=413)
+    assert '6 MiB' in rejected['detail']
+    assert w.agent.sent == [(allowed, [])]
+
+
 def test_host_origin_rebinding_and_agent_request_gate(workbench):
     c = workbench.client
     route = '/api/v1/agents/providers'

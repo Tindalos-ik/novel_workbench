@@ -8,7 +8,6 @@ from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
 
-from ..agents.api import Message
 from ..agents.public import redact
 from ..agents.runtime import Runtime
 from ..agents.settings import capabilities, fields
@@ -34,13 +33,27 @@ _UPDATE_FIELDS = ("title", "body", "meta", "tags")
 _PREVIOUS_VOLUME_EXCERPT_CHARS = 2000
 
 
-def _ref(value, expected=None):
+def _reference_value(value):
+    if isinstance(value, str):
+        shown = redact(value)[:80]
+        return repr(shown) + ("…" if len(value) > 80 else "")
+    if isinstance(value, (dict, list)):
+        return f"{type(value).__name__}（{len(value)} 项）"
+    return repr(value)[:80]
+
+
+def _ref(value, expected=None, *, field="小说资源引用"):
     if not isinstance(value, dict):
-        raise invalid("小说资源引用必须包含 collection 和 id。")
+        raise invalid(f"{field} = {_reference_value(value)}：必须是包含 collection 和 id 的对象。")
+    collection, ident = value.get("collection"), value.get("id")
     try:
-        group, key = C(value.get("collection")), _ID.validate_python(value.get("id"))
+        group = C(collection)
     except ValueError:
-        raise invalid("小说资源引用中的集合或 ID 无效。") from None
+        raise invalid(f"{field}.collection = {_reference_value(collection)}：不是有效的小说资源集合。") from None
+    try:
+        key = _ID.validate_python(ident)
+    except ValidationError:
+        raise invalid(f"{field}.id = {_reference_value(ident)}：必须是 32 位小写十六进制 ID。") from None
     if expected is not None and group != expected:
         raise invalid(f"该选择器需要 {expected.value} 资源引用。")
     return group, key
@@ -356,9 +369,12 @@ class WorkflowServices:
         root = self._agent_root(resources)
         if "skill" in config:
             require_skill(self.skill_root, config["skill"])
-        for value in _refs(refs):
+        for index, value in enumerate(_refs(refs)):
             if not _dynamic(value):
-                resources.require(*_ref(value))
+                field = f"references[{index}]"
+                group, ident = _ref(value, field=field)
+                if resources.find(group, ident) is None:
+                    raise invalid(f"{field} = {group.value}/{ident}：未在该项目找到所选小说资料。")
         if any(_dynamic(config.get(key)) for key in keys):
             if not _dynamic(config.get("provider")):
                 self.runtime.registry.require(config.get("provider"), root, new_session=True)
@@ -480,11 +496,7 @@ class WorkflowServices:
                 f"--- SKILL.md 正文 ---\n{body}\n--- SKILL.md 正文结束 ---\n\n"
                 + prompt
             )
-        try:
-            message = Message(text=prompt, resourceRefs=[dict(collection=group, id=ident) for group, ident in
-                              map(_ref, _refs(refs))])
-        except ValidationError:
-            raise invalid("Agent 提示词或资料引用超过 V2 消息限制。") from None
+        resource_refs = [_ref(value, field=f"references[{index}]") for index, value in enumerate(_refs(refs))]
 
         if row is None:
             title = redact(f'工作流 · {meta["node_id"]}', 160)
@@ -495,7 +507,7 @@ class WorkflowServices:
         if emit is not None and isawaitable(pending := emit(
                 dict(kind="workflow.agent_dispatch", session_id=sid, **origin, data={}))):
             await pending
-        tid = runtime.start_workflow(row, root, message, origin)["id"]
+        tid = runtime.start_workflow(row, root, prompt, resource_refs, origin)["id"]
         try:
             result = await self._agent_result(sid, tid, provider, format_, origin, emit)
             if digest is not None:
@@ -524,6 +536,7 @@ class WorkflowServices:
                 if emit is not None and isawaitable(pending := emit(envelope)):
                     await pending
                 if kind == "message.user":
+                    # Store the public preview, never the raw prompt used for dispatch.
                     result.update(prompt=data["text"], references=data["resourceRefs"])
                 elif kind in ("message.start", "text.delta", "message.end"):
                     key, value = data.get("messageId", ""), data.get("text")

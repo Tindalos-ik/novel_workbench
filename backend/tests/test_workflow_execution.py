@@ -103,6 +103,83 @@ def test_agent_sessions_follow_run_policy_and_are_visible_in_v2_history(workbenc
     assert len(provider.turns) == 4
 
 
+def test_long_workflow_prompt_reaches_driver_unchanged_and_history_is_a_redacted_preview(workbench):
+    api, _, provider = workbench
+    partial = " password: synthetic"
+    lead = "潮" * (24_000 - len(partial))
+    prompt = lead + partial + "_PASSWORD\n上游正文结束。"
+    graph = api.create(definition(
+        node("source", "prompt", template="{{inputs.draft}}"),
+        node("writer", "agent", provider="omp", prompt="{{nodes.source.output}}"),
+        inputs=[input_field("draft", "long_text")],
+    ))
+
+    completed = api.wait(api.start(graph, draft=prompt), "completed")
+    [turn] = provider.turns
+    assert turn["text"] == prompt
+    [attempt] = attempts(completed, "writer")
+    history = api.agent("GET", f"/sessions/{attempt['session_id']}/history?latest=true")["events"]
+    [record] = [event["data"]["text"] for event in history if event["kind"] == "message.user"]
+    assert record == attempt["metadata"]["prompt"] == lead + " \n\n[提示词预览已截断]"
+
+
+def test_workflow_agent_sends_large_reference_bodies_in_order_without_chat_limits(workbench):
+    api, book, provider = workbench
+    sizes = [100 * 1024] * 3 + [128 * 1024 + 1] + [32] * 9
+    documents = [book.create("corpus", "corpus", f"资料 {i}", body=chr(65 + i) * size)
+                 for i, size in enumerate(sizes)]
+    refs = [ref("corpus", doc) for doc in documents]
+    graph = api.create(definition(node("writer", "agent", provider="omp", prompt="整合资料。", references=refs)))
+
+    completed = api.wait(api.start(graph), "completed")
+    [turn] = provider.turns
+    assert turn["text"] == "\n\n".join([
+        "整合资料。",
+        *(f'用户选取的小说资料：{doc["title"]} (corpus/{doc["id"]}.md)\n{doc["body"]}' for doc in documents),
+    ])
+    [attempt] = attempts(completed, "writer")
+    assert [item["id"] for item in attempt["metadata"]["references"]] == [doc["id"] for doc in documents]
+    assert attempt["metadata"]["prompt"] == "整合资料。"
+
+    chat = api.agent("POST", "/sessions", {"provider": "omp"}, status=201)
+    path = f"/sessions/{chat['id']}/messages"
+    for rejected, status in ((refs, 422), (refs[3:4], 413), (refs[:3], 413)):
+        api.agent("POST", path, {"text": "整合资料。", "resourceRefs": rejected}, status=status)
+    assert provider.turns == [turn]
+
+
+@pytest.mark.parametrize(("field", "bad", "reason"), [
+    ("collection", "invented", "不是有效的小说资源集合"),
+    ("id", "not-an-id", "必须是 32 位"),
+])
+def test_workflow_agent_reference_errors_identify_static_and_rendered_values(workbench, field, bad, reason):
+    api, _, provider = workbench
+    reference = {"collection": "corpus", "id": "0" * 32}
+
+    def graph(value):
+        return definition(node("writer", "agent", provider="omp", prompt="整合资料。",
+                               references={**reference, field: value}), inputs=[input_field("bad")])
+
+    expected = f"references[0].{field} = {bad!r}：{reason}"
+    [issue] = api.call("POST", "/validate", graph(bad))["errors"]
+    assert issue["node_id"] == "writer" and expected in issue["message"]
+
+    failed = api.wait(api.start(api.create(graph("{{inputs.bad}}")), bad=bad), "failed")
+    assert expected in failed["nodes"]["writer"]["error"] and provider.turns == []
+
+
+def test_workflow_agent_duplicate_reference_reports_index_and_value(workbench):
+    api, book, provider = workbench
+    doc = book.create("corpus", "corpus", "资料", body="正文。")
+    reference = ref("corpus", doc)
+    graph = api.create(definition(node("writer", "agent", provider="omp", prompt="整合资料。",
+                                       references=[reference, reference])))
+
+    failed = api.wait(api.start(graph), "failed")
+    assert f"references[1] = corpus/{doc['id']}：同一条小说资料不能重复引用" in failed["nodes"]["writer"]["error"]
+    assert provider.turns == []
+
+
 def test_incompatible_shared_session_configuration_is_flagged_before_any_native_turn(workbench):
     api, _, provider = workbench
     shared = {"provider": "omp", "session": "shared", "session_key": "same-story"}

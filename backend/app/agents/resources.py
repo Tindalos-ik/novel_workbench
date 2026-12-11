@@ -7,11 +7,13 @@ from ..files import checked, read_bounded, version, write_atomic
 from ..models import Collection
 from ..repository import Repository
 from .public import redact
+from .text import TextFilter
 
 
 _INSTRUCTIONS = {'omp': '.omp/AGENTS.md', 'codex': 'AGENTS.md', 'agy': 'AGENTS.md'}
 _TEXT = {'text/plain', 'text/markdown'}
 _IMAGES = {'image/png', 'image/jpeg', 'image/webp', 'image/gif'}
+_WORKFLOW_PROMPT_PREVIEW_CHARS = 24_000
 
 
 def item(root, collection, stored, *, body=False):
@@ -88,21 +90,29 @@ def _valid_image(media, data):
     return data.startswith(b'RIFF') and data[8:12] == b'WEBP'
 
 
-def prepare(root, text, refs, uploads, images):
+def prepare(root, text, refs, uploads, images, *, workflow):
     blocks, metadata, image_list, ref_list = [], [], [], []
     total = 0
     seen = set()
-    for ref in refs:
-        key = (ref.collection, ref.id)
+    for index, key in enumerate(refs):
+        collection, ident = key
         if key in seen:
+            if workflow:
+                raise WorkbenchError(422, f'references[{index}] = {collection.value}/{ident}：同一条小说资料不能重复引用。')
             raise WorkbenchError(422, '同一条小说资料不能重复引用。')
         seen.add(key)
-        record = lookup(root, *key, body=True)
+        try:
+            record = lookup(root, collection, ident, body=True)
+        except WorkbenchError as exc:
+            if not workflow:
+                raise
+            raise WorkbenchError(exc.status, f'references[{index}] = {collection.value}/{ident}：{exc.detail}') from None
         body = record.pop('text')
-        size = len(body.encode('utf-8'))
-        total += size
-        if size > 128 * 1024 or total > 256 * 1024:
-            raise WorkbenchError(413, '引用正文过长，请减少引用或发送摘录。')
+        if not workflow:
+            size = len(body.encode('utf-8'))
+            total += size
+            if size > 128 * 1024 or total > 256 * 1024:
+                raise WorkbenchError(413, '引用正文过长，请减少引用或发送摘录。')
         blocks.append(f'用户选取的小说资料：{record["title"]} ({record["path"]})\n{body}')
         ref_list.append({k: redact(v) for k, v in record.items()})
     total = 0
@@ -138,7 +148,13 @@ def prepare(root, text, refs, uploads, images):
         metadata.append(dict(name=redact(name, 200), mimeType=media, size=len(data)))
     if not text.strip() and not blocks and not image_list:
         raise WorkbenchError(422, '请输入消息或选择要提交的资料。')
-    return '\n\n'.join([text, *blocks]), image_list, dict(text=redact(text), resourceRefs=ref_list, attachments=metadata)
+    # Only the history projection is bounded. Leave any partial credential at the preview boundary unpublished.
+    if workflow and len(text) > _WORKFLOW_PROMPT_PREVIEW_CHARS:
+        preview = TextFilter().feed(text[:_WORKFLOW_PROMPT_PREVIEW_CHARS]) + '\n\n[提示词预览已截断]'
+    else:
+        preview = redact(text)
+    prompt = '\n\n'.join([text, *blocks]) if blocks else text
+    return prompt, image_list, dict(text=preview, resourceRefs=ref_list, attachments=metadata)
 
 
 def instructions(root, provider, *, update=None):

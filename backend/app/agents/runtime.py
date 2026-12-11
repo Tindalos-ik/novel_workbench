@@ -297,19 +297,19 @@ class Runtime:
     def start(self, row, root, message):
         if row['workflow'] is not None:
             raise WorkbenchError(409, '工作流会话只能由关联工作流发送消息。')
-        return self._start(row, root, message, None)
+        refs = ((ref.collection, ref.id) for ref in message.resourceRefs)
+        return self._start(row, root, message.text, refs, message.attachments, None)
 
-    def start_workflow(self, row, root, message, origin):
-        return self._start(row, root, message, origin)
+    def start_workflow(self, row, root, text, refs, origin):
+        return self._start(row, root, text, refs, (), origin)
 
-    def _start(self, row, root, message, origin):
+    def _start(self, row, root, text, refs, uploads, origin):
         sid = row['id']
         self.ensure_idle(sid)
         adapter, _ = self.registry.require(row['provider'], root)
-        projected = prepare(root, message.text, message.resourceRefs, message.attachments,
-                            capabilities(adapter)['images'])
+        text, attachments, record = prepare(root, text, refs, uploads, capabilities(adapter)['images'],
+                                            workflow=origin is not None)
         slot = self.slot_for(row, root)
-        text, attachments, record = projected
         if origin is not None:
             record['workflow'] = origin
         slot.failure = slot.cancel = None

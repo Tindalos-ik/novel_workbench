@@ -19,7 +19,7 @@ from app.agents.providers._jsonrpc import NativeError, Rejected
 from app.agents.registry import candidates, valid_executable
 from app.main import create_app
 from conftest import Book
-from workflow_fixtures import BASE, WorkflowAPI, definition, node, ref
+from workflow_fixtures import BASE, WorkflowAPI, definition, input_field, node, ref
 
 
 _DOUBLE = r'''
@@ -391,7 +391,9 @@ def test_agy_sends_workbench_skill_in_first_turn_revision_and_retry(skill_http_b
 
     monkeypatch.setattr(agy, 'launch', launch)
     selected = workbench_root / '.agents/skills/editorial/SKILL.md'
-    initial_body = '# 工作台校对\r\n先核对雨量 WORKBENCH_FIRST。'
+    skill_intro = '# 工作台校对\r\npassword: SYNTHETIC_SKILL_CREDENTIAL\r\n'
+    skill_tail = '\r\n先核对雨量 WORKBENCH_FIRST。'
+    initial_body = skill_intro + 'a' * (24_000 - len((skill_intro + skill_tail).encode('utf8'))) + skill_tail
     revision_body = '# 工作台校对\n改为核对水位 WORKBENCH_REVISION。'
     retry_body = '# 工作台校对\n最后核对潮位 WORKBENCH_RETRY。'
     for path, body in (
@@ -408,11 +410,13 @@ def test_agy_sends_workbench_skill_in_first_turn_revision_and_retry(skill_http_b
     assert catalog.json() == [dict(id=name, name=name) for name in ('editorial', 'secret-other')]
     api.agent('PUT', '/providers/agy/executable', {'path': str(exe)})
     directive = '保留原意，提交完整稿件。'
+    upstream = '上游长篇正文。\n' * 4000 + 'SOURCE_TAIL'
     graph = api.create(definition(
-        node('writer', 'agent', provider='agy', prompt=directive + '\n\nDRAFT_SOURCE_SENTINEL',
+        node('writer', 'agent', provider='agy', prompt=directive + '\n\nDRAFT_SOURCE_SENTINEL\n{{nodes.start.output.source}}',
              session='shared', session_key='draft:writer', revision_prompt=directive,
              format='json', schema={'draft': 'string'}),
         node('author', 'review', revision_node='writer'),
+        inputs=[input_field('source', 'long_text')],
     ))
     route = f"/{graph['id']}"
     assert 'skill' not in api.call('GET', route)['nodes'][1]['config']
@@ -422,10 +426,18 @@ def test_agy_sends_workbench_skill_in_first_turn_revision_and_retry(skill_http_b
     assert reopened['nodes'][1]['config']['skill'] == 'editorial'
     assert api.call('POST', '/validate', reopened) == {'valid': True, 'errors': []}
 
-    run_id = api.start(reopened)
+    run_id = api.start(reopened, source=upstream)
     run = api.wait(run_id, 'waiting_review')
     first = run['nodes']['writer']['attempts'][-1]
     assert first['output'] == {'draft': 'First draft.'}
+    initial, = sent_prompts()
+    assert initial.split('--- SKILL.md 正文 ---\n', 1)[1] == (
+        initial_body + '\n--- SKILL.md 正文结束 ---\n\n' + directive + '\n\nDRAFT_SOURCE_SENTINEL\n' + upstream
+        + '\n\n仅返回一个 JSON 对象，不要附加说明。必须包含以下字段及类型：\n{\n  "draft": "string"\n}'
+    )
+    preview = first['metadata']['prompt']
+    assert '[已脱敏]' in preview and 'SYNTHETIC_SKILL_CREDENTIAL' not in preview
+    assert preview.endswith('[提示词预览已截断]') and 'SOURCE_TAIL' not in preview
     assert run['snapshot']['nodes'][1]['config']['skill'] == 'editorial'
 
     selected.write_bytes(revision_body.encode('utf8'))
