@@ -81,5 +81,6 @@ class Document(Input):
 
 
 class Resource(Document):
+    path: str
     version: Version
     words: int

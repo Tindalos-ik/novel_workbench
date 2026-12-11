@@ -22,12 +22,13 @@ ORDER_STEP = 1024
 @dataclass(slots=True)
 class Stored:
     path: Path
+    relative_path: str
     document: Document
     disk_version: str
     revision: str
 
     def resource(self, *, words: int | None = None) -> Resource:
-        return Resource(**self.document.model_dump(), version=self.revision,
+        return Resource(**self.document.model_dump(), path=self.relative_path, version=self.revision,
                         words=count_words(self.document.body) if words is None else words)
 
 
@@ -48,8 +49,9 @@ class Repository:
     def _stored(self, path: Path, document: Document, raw: bytes) -> Stored:
         disk_version = version(raw)
         # A move in a third-party editor changes the revision, even with identical bytes.
-        revision = version(f"{disk_version}:{path.relative_to(self.root).as_posix()}".encode())
-        return Stored(path, document, disk_version, revision)
+        relative_path = path.relative_to(self.root).as_posix()
+        revision = version(f"{disk_version}:{relative_path}".encode())
+        return Stored(path, relative_path, document, disk_version, revision)
 
     def _read(self, collection: C, path: Path) -> Stored:
         raw = read_bytes(path)
@@ -119,6 +121,7 @@ class Repository:
 
     def entries(self, collection: C, key: str | None = None, *, parent: str | None = None) -> dict[str, Stored]:
         entries = {}
+        book_outline = False
         for path in self._paths(collection, key, parent=parent):
             try:
                 stored = self._read(collection, path)
@@ -128,6 +131,10 @@ class Repository:
             key = stored.document.id
             if key in entries:
                 raise WorkbenchError(409, f"集合中存在重复的资源 ID：{key}。")
+            if collection == C.OUTLINES and stored.document.meta["scope"] == "book":
+                if book_outline:
+                    raise WorkbenchError(409, "一个项目只能有一份总纲。")
+                book_outline = True
             entries[key] = stored
         return entries
 

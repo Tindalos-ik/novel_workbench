@@ -179,13 +179,19 @@ async def output(config, context, services):
     resolved = context.materialize({key: item for key, item in config.items() if key != "content"})
     target = resolved.get("target")
     mode = resolved.get("mode") or "artifact"
+    reviewed = context.execution_metadata.get("reviewed_resources")
+    proof = None
     references = []
     if is_type(target, "resource"):
         ref = {key: target[key] for key in ("collection", "id")}
         references.append(ref)
         if mode == "update":
-            revision = target.get("version")
-            if revision is None:
+            if reviewed is not None:
+                proof = reviewed.get((ref["collection"], ref["id"]))
+                revision = proof["version"] if proof is not None else None
+            else:
+                revision = target.get("version")
+            if revision is None and reviewed is None:
                 # Keep the revision the author actually reviewed, if the context read it earlier.
                 revision = next((record["version"]
                                  for record in context.execution_metadata.get("resource_reads", ())
@@ -203,10 +209,11 @@ async def output(config, context, services):
         "resources": references,
         "effect": {"mode": mode, "target": target, "resource": resolved.get("resource") if mode == "create" else None},
     }
-    if mode == "update" and "version" not in target:
+    if mode == "update" and "version" not in target and reviewed is None:
         # For targets not read by the graph, take the baseline now, not when the author clicks Apply.
         artifact["effect"] = services.capture_effect({**artifact, "project_id": context.project_id})
-    return NodeResult(content, artifact=artifact)
+    # An opted-in draft without comparison proof stays unpinned; Apply rejects it.
+    return NodeResult(content, artifact=artifact, metadata={"resources": [proof]} if proof is not None else {})
 
 
 async def end(config, context, services):

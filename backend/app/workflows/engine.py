@@ -5,7 +5,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from ..errors import WorkbenchError, invalid
-from .context import ExecutionContext, draft_revision_prompt
+from .context import ExecutionContext, draft_revision_prompt, references
 from .definition import UNSUPPORTED_RESOURCE_NODE, Definition, branch
 from .nodes import execute
 from .store import WorkflowStore, conflict, dump, now
@@ -71,6 +71,46 @@ def _resource_reads(graph, states):
             return
 
 
+def _compared_records(reference, start_id, named):
+    # Only full text projected into the comparison proves display. Links resolve
+    # the live document in the UI, and do not show a pinned revision.
+    prefix = ('nodes', start_id, 'output', 'resources')
+    for path in references(reference):
+        if path[:4] != prefix or len(path) < 6 or path[4] not in named:
+            continue
+        records = named[path[4]]['resources']
+        suffix = path[5:]
+        if suffix == ('content',):
+            shown = records if len(records) == 1 else (row for row in records if row['content'])
+        elif len(suffix) == 3 and suffix[0] == 'resources' and suffix[2] == 'content':
+            index = int(suffix[1])  # ExecutionContext resolves this list index before the review can be accepted.
+            shown = (records[index],)
+        else:
+            continue
+        for record in shown:
+            if 'summary_available' not in record and 'excerpt_start' not in record:
+                yield record
+
+
+def _reviewed_resources(graph, states, node_id):
+    """Return the latest accepted, displayed revision for each resource."""
+    start_id = graph.refresh_start.id
+    ancestors = graph.active_ancestors(node_id, states)
+    latest = {key: states[key]['attempts'][-1] for key in ancestors}
+    reads = {item['id']: item['resource_reads'] for item in latest.values() if 'resource_reads' in item}
+    accepted = sorted(((key, item) for key, item in latest.items() if item.get('decision') in ('approve', 'edit')),
+                      key=lambda pair: pair[1]['finished_at'])
+    proven = {}
+    for key, review in accepted:
+        if review['review'].get('reference') is None:
+            continue
+        source = review.get('resource_source')
+        named = reads[source] if source else states[start_id]['output']['resources']
+        for record in _compared_records(graph.nodes[key].config.get('reference'), start_id, named):
+            proven[record['collection'], record['id']] = record
+    return proven
+
+
 def _agent_usage(attempts):
     fields = {'input': 'input', 'output': 'output', 'total': 'total',
               'cacheRead': 'cache_read', 'cacheWrite': 'cache_write'}
@@ -96,6 +136,10 @@ def _agent_usage(attempts):
 class Graph:
     def __init__(self, definition: Definition):
         self.nodes = {node.id: node for node in definition.nodes}
+        # Copies get new workflow IDs. The Start flag is the persisted opt-in.
+        self.refresh_start = next((node for node in definition.nodes
+                                   if node.type == 'start' and 'resources' in node.config
+                                   and node.config.get('refresh_resources') is True), None)
         self.incoming = defaultdict(list)
         self.outgoing = defaultdict(list)
         for edge in definition.edges:
@@ -298,11 +342,41 @@ class WorkflowEngine:
                 self._save(run, revision, 'run.interrupted', node_id=node_id)
             raise
 
+    async def _bind_resources(self, graph, spec, states, context, attempt):
+        start = graph.refresh_start
+        meta = context.execution_metadata
+        if spec.type == 'agent':
+            named = await self.services.read_start_resources(start.config['resources'], context)
+            attempt['resource_reads'] = named
+        else:
+            # A review displays its upstream Agent's snapshot, not a new read.
+            ancestors = graph.active_ancestors(spec.id, states)
+            candidates = (states[key]['attempts'][-1] for key in ancestors)
+            source = max((item for item in candidates
+                          if 'resource_reads' in item),
+                         key=lambda item: item['finished_at'], default=None)
+            if source is None:
+                named = context.node_outputs[start.id]['resources']
+            else:
+                named = source['resource_reads']
+                attempt['resource_source'] = source['id']
+        start_output = {**context.node_outputs[start.id], 'resources': named}
+        context.node_outputs[start.id] = start_output
+        if any(edge.source == start.id for edge in graph.incoming[spec.id]):
+            inputs = graph.inputs(spec.id, {**states, start.id: {**states[start.id], 'output': start_output}})
+            attempt['inputs'] = context.variables = meta['node_inputs'] = inputs
+        refs = {}
+        _add_refs(refs, [record for result in named.values() for record in result['resources']])
+        versions = list(refs.values())
+        attempt['metadata'] = {'resources': versions}
+        meta['bound_resource_versions'] = versions
+
     async def _execute(self, run, revision, graph, node_id):
-        spec, state = graph.nodes[node_id], run['nodes'][node_id]
+        states = run['nodes']
+        spec, state = graph.nodes[node_id], states[node_id]
         project_id, execution_id = run['project_id'], run['id']
         attempt_id = uuid4().hex
-        inputs = graph.inputs(node_id, run['nodes'])
+        inputs = graph.inputs(node_id, states)
         feedback = state.pop('revision_feedback', None)
         previous = state.pop('revision_from', None)
         revision_reviews = state.pop('revision_reviews', ())
@@ -315,7 +389,6 @@ class WorkflowEngine:
             attempt['revision_reviews'] = revision_reviews
         state['attempts'].append(attempt)
         state.update(status='running', error=None, output=None, review=None)
-        self._save(run, revision, 'node.running', node_id=node_id, attempt_id=attempt_id, node_status='running')
 
         async def emit(event):
             self._agent_event(project_id, execution_id, node_id, attempt_id, event)
@@ -325,9 +398,17 @@ class WorkflowEngine:
                                 node_inputs=inputs, review_feedback=notes,
                                 revision_feedback=feedback if not revision_reviews else None,
                                 revision_from=previous, revision_source=source, emit=emit)
-        if spec.type == 'output':
-            context.execution_metadata['resource_reads'] = _resource_reads(graph, run['nodes'])
         try:
+            try:
+                if spec.type == 'output':
+                    if graph.refresh_start is None:
+                        context.execution_metadata['resource_reads'] = _resource_reads(graph, states)
+                    else:
+                        context.execution_metadata['reviewed_resources'] = _reviewed_resources(graph, states, node_id)
+                elif graph.refresh_start is not None and spec.type in ('agent', 'review'):
+                    await self._bind_resources(graph, spec, states, context, attempt)
+            finally:
+                self._save(run, revision, 'node.running', node_id=node_id, attempt_id=attempt_id, node_status='running')
             timeout = None if spec.type == 'review' else spec.strategy.timeout_seconds
             async with asyncio.timeout(timeout):
                 result = await execute(spec, context, self.services)

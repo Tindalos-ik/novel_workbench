@@ -338,6 +338,21 @@ def chapter_preset(api, book):
     return template, chapter, inputs
 
 
+def current_review(api, run_id, node_id):
+    run = api.wait(run_id, "waiting_review")
+    assert run["nodes"][node_id]["status"] == "waiting_review"
+    return run
+
+
+def approve(api, run_id, *node_ids):
+    for node_id in node_ids:
+        review_action(api, current_review(api, run_id, node_id), node_id, "approve")
+
+
+def read_versions(run, node_id):
+    return {item["id"]: item["version"] for item in attempts(run, node_id)[-1]["metadata"]["resources"]}
+
+
 def review_action(api, run, node_id, decision, **payload):
     active = run["nodes"][node_id]
     assert active["status"] == "waiting_review"
@@ -353,6 +368,8 @@ def test_copied_chapter_template_revises_only_the_reviewed_draft_threads(workben
         shared = {item["id"]: item["config"]["session_key"] for item in preset["nodes"]
                   if item["type"] == "agent" and item["config"].get("session") == "shared"}
         assert shared.keys() == revisable and len(set(shared.values())) == len(shared), preset["name"]
+        start = next(item for item in preset["nodes"] if item["type"] == "start")
+        assert (start["config"].get("refresh_resources") is True) == (preset["id"] == "chapter-writing")
 
     template, chapter, inputs = chapter_preset(api, book)
     graph = api.create({**template, "name": "入港创作·作者副本"})
@@ -364,6 +381,7 @@ def test_copied_chapter_template_revises_only_the_reviewed_draft_threads(workben
         assert provider.connections == [(action, turn["native_id"]) for turn in provider.turns
                                         for action in ("open", "close")]
         return result
+    review_action(api, waiting(run_id), "analyze_review", "approve")
 
     plans = waiting(run_id)
     plan_orig = provider.turns[-1]["text"]
@@ -377,25 +395,26 @@ def test_copied_chapter_template_revises_only_the_reviewed_draft_threads(workben
         assert attempts(plans, "plan")[-1]["feedback"] == feedback
     review_action(api, plans, "plan_review", "approve")
     drafts = waiting(run_id)
-    assert chapter["body"] in provider.turns[-2]["text"]
+    assert chapter["body"] in provider.turns[-1]["text"]
     for feedback in ("把灯光写成角色看到的反射。", "结尾只保留一句对白。"):
-        review_action(api, drafts, "draft_review", "revise", feedback=feedback)
+        review_action(api, drafts, "writer_review", "revise", feedback=feedback)
         drafts = waiting(run_id)
-        writer_prompt, audit_prompt = (turn["text"] for turn in provider.turns[-2:])
-        assert feedback in writer_prompt and chapter["body"] not in writer_prompt
-        assert attempts(drafts, "writer")[-1]["output"] in audit_prompt
+        assert feedback in provider.turns[-1]["text"] and chapter["body"] not in provider.turns[-1]["text"]
         assert attempts(drafts, "writer")[-1]["feedback"] == feedback
-    review_action(api, drafts, "draft_review", "approve")
+    review_action(api, drafts, "writer_review", "approve")
+    audited = waiting(run_id)
+    assert attempts(audited, "writer")[-1]["output"] in provider.turns[-1]["text"]
+    review_action(api, audited, "audit_review", "approve")
     done = api.wait(run_id, "completed")
 
     groups = {name: attempts(done, name) for name in ("analyze", "plan", "writer", "audit")}
-    assert [len(group) for group in groups.values()] == [1, 3, 3, 3]
+    assert [len(group) for group in groups.values()] == [1, 3, 3, 1]
     all_attempts = [item for group in groups.values() for item in group]
     for key in ("id", "task_id"):
         assert len({item[key] for item in all_attempts}) == len(all_attempts)
     first_native = {item["metadata"]["native_session_id"] for item in all_attempts}
     first_sid = {item["session_id"] for item in all_attempts}
-    assert len(first_native) == len(first_sid) == 6
+    assert len(first_native) == len(first_sid) == 4
     for group in (groups["plan"], groups["writer"]):
         assert len({item["metadata"]["native_session_id"] for item in group}) == 1
         [sid] = {item["session_id"] for item in group}
@@ -403,12 +422,10 @@ def test_copied_chapter_template_revises_only_the_reviewed_draft_threads(workben
         messages = [event for event in events if event["kind"] == "message.user"]
         assert [(event["taskId"], event["data"]["workflow"]["attempt_id"]) for event in messages] == [
             (item["task_id"], item["id"]) for item in group]
-    assert len({item["session_id"] for item in groups["audit"]}) == 3
-    assert len({item["metadata"]["native_session_id"] for item in groups["audit"]}) == 3
 
     second_id = api.start(graph, **inputs)
-    review_action(api, waiting(second_id), "plan_review", "approve")
-    review_action(api, waiting(second_id), "draft_review", "approve")
+    for stage in ("analyze", "plan", "writer", "audit"):
+        review_action(api, waiting(second_id), f"{stage}_review", "approve")
     second = api.wait(second_id, "completed")
     fresh = [attempts(second, name)[0] for name in groups]
     assert first_sid.isdisjoint(item["session_id"] for item in fresh)
@@ -422,6 +439,7 @@ def test_short_draft_revision_preserves_structured_constraints(workbench):
     plan = next(item for item in template["nodes"] if item["id"] == "plan")
     plan["config"].update(format="json", schema={"body": "string", "meta": "object"})
     run_id = api.start(api.create(template), **inputs)
+    approve(api, run_id, "analyze_review")
     first = api.wait(run_id, "waiting_review")
     review_action(api, first, "plan_review", "revise", feedback="改用新人物身份。")
     revised = api.wait(run_id, "waiting_review")
@@ -438,12 +456,12 @@ def test_rewinding_a_different_draft_keeps_full_prompt_and_restarts_downstream_t
     api, book, provider = workbench
     template, chapter, inputs = chapter_preset(api, book)
     # The author views the writer's output but sends the plan node back, not its own reviewed output.
-    next(item for item in template["nodes"] if item["id"] == "draft_review")["config"]["revision_node"] = "plan"
+    next(item for item in template["nodes"] if item["id"] == "writer_review")["config"]["revision_node"] = "plan"
     run_id = api.start(api.create(template), **inputs)
-    review_action(api, api.wait(run_id, "waiting_review"), "plan_review", "approve")
+    approve(api, run_id, "analyze_review", "plan_review")
     first = api.wait(run_id, "waiting_review")
     plan = attempts(first, "plan")[0]
-    review_action(api, first, "draft_review", "revise", feedback="重排方案的高潮。")
+    review_action(api, first, "writer_review", "revise", feedback="重排方案的高潮。")
     replanned = api.wait(run_id, "waiting_review")
     assert attempts(replanned, "plan")[-1]["session_id"] == plan["session_id"]
     assert provider.turns[-1]["native_id"] == plan["metadata"]["native_session_id"]
@@ -453,7 +471,7 @@ def test_rewinding_a_different_draft_keeps_full_prompt_and_restarts_downstream_t
     old, new = attempts(rerun, "writer")
     assert old["session_id"] != new["session_id"]
     assert old["metadata"]["native_session_id"] != new["metadata"]["native_session_id"]
-    assert chapter["body"] in provider.turns[-2]["text"]
+    assert chapter["body"] in provider.turns[-1]["text"]
 
 
 def test_draft_revision_refuses_a_different_native_resume_without_replaying(workbench, monkeypatch):
@@ -461,6 +479,7 @@ def test_draft_revision_refuses_a_different_native_resume_without_replaying(work
     template, _, inputs = chapter_preset(api, book)
     next(item for item in template["nodes"] if item["id"] == "plan")["strategy"] = {"max_retries": 2}
     run_id = api.start(api.create(template), **inputs)
+    approve(api, run_id, "analyze_review")
     reviewing = api.wait(run_id, "waiting_review")
     initial = attempts(reviewing, "plan")[0]
     native = initial["metadata"]["native_session_id"]
@@ -500,3 +519,238 @@ def test_existing_custom_review_preserves_original_full_prompt_and_session_polic
     assert done["snapshot"]["nodes"] == graph["nodes"]
     sids = {item["session_id"] for item in [*attempts(done, "writer"), *attempts(done, "editor")]}
     assert len(sids) == len({item["native_id"] for item in provider.turns}) == (1 if shared else 3)
+
+
+@pytest.mark.parametrize("concurrent_edit", [False, True], ids=["apply-once", "reject-after-review"])
+def test_chapter_refresh_follows_live_relationships_and_pins_reviewed_write(workbench, concurrent_edit):
+    api, book, provider = workbench
+    template, chapter, inputs = chapter_preset(api, book)
+    source_volume = book.get("volumes", {"id": chapter["parent_id"]})
+    source_volume = book.patch("volumes", source_volume, body="启动时的卷正文")
+    destination = book.create("volumes", "volume", "雾港卷", body="目的卷旧正文")
+    source_prior = book.create("chapters", "chapter", "源卷前文", parent_id=source_volume["id"],
+                               order=chapter["order"] - 1, body="启动时的前章正文")
+    destination_prior = [
+        book.create("chapters", "chapter", f"目的卷前文{index}", parent_id=destination["id"], body=f"新前文{index}")
+        for index in range(3)
+    ]
+
+    def outline(title, scope, target=None):
+        return book.create("outlines", "outline", title, body=f"{title}原文",
+                           meta={"scope": scope, "target_id": target and target["id"]})
+
+    total = outline("总纲", "book")
+    source_outline = outline("源卷大纲", "volume", source_volume)
+    destination_outline = outline("目的卷大纲", "volume", destination)
+    detail = outline("细纲", "chapter", chapter)
+    template["nodes"][1]["config"]["prompt"] += "\n\n[approval]"
+    graph = api.create(template)
+    run_id = api.start(graph, **inputs)
+    native = api.wait(run_id, "waiting_approval")
+    assert read_versions(native, "analyze") == {
+        item["id"]: item["version"] for item in (total, source_volume, source_outline, detail, source_prior, chapter)
+    }
+    accept(api.control(run_id, "pause"))
+    destination = book.patch("volumes", destination, body="目的卷修订正文")
+    total = book.patch("outlines", total, body="总纲修订正文")
+    destination_outline = book.patch("outlines", destination_outline, body="目的卷修订大纲")
+    new_detail = book.patch("outlines", detail, body="移动后修订细纲")
+    chapter = book.patch("chapters", chapter, parent_id=destination["id"],
+                         order=destination_prior[-1]["order"] + 1, body="移动后修订正文")
+    sid = attempts(native, "analyze")[-1]["session_id"]
+    [approval] = api.agent("GET", f"/sessions/{sid}/history?latest=true")["pendingApprovals"]
+    api.agent("POST", f"/sessions/{sid}/approvals/{approval['requestId']}", {"optionId": "native-yes"}, status=204)
+    paused = api.wait(run_id, "paused")
+    assert attempts(paused, "analyze_review") == [] and len(provider.turns) == 1
+    accept(api.control(run_id, "resume"))
+
+    analysis = current_review(api, run_id, "analyze_review")
+    review = analysis["nodes"]["analyze_review"]["review"]
+    assert [(row["version"], row["content"]) for row in review["resources"]] == [(detail["version"], detail["body"])]
+    note1, note2, note3, note4 = "保留旧港口约束。", "采用新分卷方案。", "正文只保留对白。", "通过报告，不把报告写进正文。"
+    review_action(api, analysis, "analyze_review", "approve", feedback=note1)
+
+    plan = current_review(api, run_id, "plan_review")
+    newest = (total, destination, destination_outline, new_detail, *destination_prior, chapter)
+    assert read_versions(plan, "plan") == {item["id"]: item["version"] for item in newest}
+    prompt = provider.turns[-1]["text"]
+    assert all(item["body"] in prompt for item in newest) and note1 in prompt
+    assert all(item["body"] not in prompt for item in (source_volume, source_outline, source_prior, detail))
+    assert plan["nodes"]["start"] == paused["nodes"]["start"]
+    assert attempts(plan, "analyze") == attempts(analysis, "analyze")
+
+    chapter = book.patch("chapters", chapter, body="方案审阅期间另存的正文")
+    approved_plan = "作者改定的创作方案"
+    review_action(api, plan, "plan_review", "edit", feedback=note2, content=approved_plan)
+    writer = current_review(api, run_id, "writer_review")
+    writer_review = writer["nodes"]["writer_review"]["review"]
+    assert writer_review["reference"] == chapter["body"]
+    assert writer_review["resources"][0]["version"] == read_versions(writer, "writer")[chapter["id"]] == chapter["version"]
+    assert all(part in provider.turns[-1]["text"] for part in (chapter["body"], approved_plan, note1, note2))
+
+    chapter = book.patch("chapters", chapter, body="正文审阅后、审查前另存的正文")
+    approved_body = "作者审定的章节正文。\n"
+    review_action(api, writer, "writer_review", "edit", feedback=note3, content=approved_body)
+    audit = current_review(api, run_id, "audit_review")
+    prompt = provider.turns[-1]["text"]
+    assert all(part in prompt for part in (chapter["body"], approved_body, approved_plan))
+    assert prompt.index(note1) < prompt.index(note2) < prompt.index(note3) and note4 not in prompt
+    audit_review = audit["nodes"]["audit_review"]["review"]
+    assert audit_review["reference"] == {"确认正文": approved_body, "原正文": chapter["body"]}
+    assert audit_review["resources"][0]["version"] == read_versions(audit, "audit")[chapter["id"]] == chapter["version"]
+    assert audit_review["content"] == attempts(audit, "audit")[-1]["output"] != approved_body
+    assert attempts(audit, "plan") == attempts(plan, "plan")
+    assert attempts(audit, "writer") == attempts(writer, "writer")
+
+    unseen = book.patch("chapters", chapter, body="最后一次审阅未曾看到的并发编辑") if concurrent_edit else chapter
+    review_action(api, audit, "audit_review", "edit", content="作者改定的审查报告，不是正文。", feedback=note4)
+    done = api.wait(run_id, "completed")
+    candidate = artifact_for(api, run_id, "save")
+    assert candidate["content"] == done["result"]["outputs"]["content"] == approved_body
+    assert attempts(done, "audit_review")[-1]["reviewer_feedback"] == note4
+    assert attempts(done, "audit_review")[-1]["review"] == audit_review
+    assert candidate["effect"]["target"] == {**ref("chapters", chapter), "version": chapter["version"]}
+    assert read_versions(done, "save")[chapter["id"]] == chapter["version"]
+    assert book.get("chapters", chapter) == unseen
+
+    path = f"/artifacts/{candidate['id']}/apply"
+    if concurrent_edit:
+        for _ in range(2):
+            denied = api.call("POST", path, {"confirmed": True}, status=409)
+            assert "已修改" in denied["detail"]
+        assert book.get("chapters", chapter) == unseen
+        assert artifact_for(api, run_id, "save") == candidate
+    else:
+        applied = api.call("POST", path, {"confirmed": True})
+        written = book.get("chapters", chapter)
+        assert written["body"] == approved_body and written["parent_id"] == destination["id"]
+        assert api.call("POST", path, {"confirmed": True}) == applied
+        assert book.get("chapters", chapter) == written
+    assert api.run(run_id) == done
+
+
+@pytest.mark.parametrize("comparison", ["removed", "links-only", "different-chapter", "no-proof"])
+def test_chapter_apply_does_not_promote_an_unshown_audit_revision(workbench, comparison):
+    api, book, provider = workbench
+    template, chapter, inputs = chapter_preset(api, book)
+    configs = {item["id"]: item["config"] for item in template["nodes"]}
+    audit_config = configs["audit_review"]
+    del audit_config["reference"]["原正文"]
+    if comparison == "removed":
+        del audit_config["resources"]
+    new_body = "正文审阅期间另存、仅供审查 Agent 读取的新版本。"
+    if comparison == "different-chapter":
+        book.create("chapters", "chapter", "同文前章", parent_id=chapter["parent_id"],
+                    order=chapter["order"] - 1, body=new_body)
+        audit_config["reference"]["别章正文"] = "{{nodes.start.output.resources.preceding.resources.0.content}}"
+    if comparison == "no-proof":
+        del configs["writer_review"]["reference"]
+
+    run_id = api.start(api.create({**template, "name": "不展示原稿的审查副本"}), **inputs)
+    approve(api, run_id, "analyze_review", "plan_review")
+    writer = current_review(api, run_id, "writer_review")
+    writer_review = writer["nodes"]["writer_review"]["review"]
+    assert writer_review["reference"] == (None if comparison == "no-proof" else chapter["body"])
+    edited = book.patch("chapters", chapter, body=new_body)
+    review_action(api, writer, "writer_review", "approve")
+    audit = current_review(api, run_id, "audit_review")
+    assert new_body in provider.turns[-1]["text"]
+    assert read_versions(audit, "audit")[chapter["id"]] == edited["version"]
+    report = audit["nodes"]["audit_review"]["review"]
+    expected = {"确认正文": writer_review["content"]}
+    if comparison == "different-chapter":
+        expected["别章正文"] = new_body
+    assert report["reference"] == expected
+    review_action(api, audit, "audit_review", "approve")
+    api.wait(run_id, "completed")
+
+    candidate = artifact_for(api, run_id, "save")
+    path = f"/artifacts/{candidate['id']}/apply"
+    denied = api.call("POST", path, {"confirmed": True}, status=409)
+    target = ref("chapters", chapter)
+    if comparison == "no-proof":
+        assert "未记录目标资源版本" in denied["detail"]
+    else:
+        assert "已修改" in denied["detail"]
+        target["version"] = chapter["version"]
+    assert candidate["effect"]["target"] == target
+    assert candidate["content"] == writer_review["content"]
+    assert book.get("chapters", chapter) == edited
+
+
+def test_chapter_rewind_and_confirmed_retry_read_again_without_rewriting_history(workbench, monkeypatch):
+    api, book, provider = workbench
+    template, chapter, inputs = chapter_preset(api, book)
+    original_open = provider.open
+    failure_marker = "退回方案：保留雾钟。"
+    fail_turn = True
+
+    async def open_with_failed_revision(*args):
+        driver = await original_open(*args)
+        send = driver.send
+
+        async def fail_one_revision(prompt, attachments):
+            nonlocal fail_turn
+            await send(prompt, attachments)
+            if fail_turn and failure_marker in prompt:
+                fail_turn = False
+                raise RuntimeError("修改消息发送后连接中断")
+
+        driver.send = fail_one_revision
+        return driver
+
+    monkeypatch.setattr(provider, "open", open_with_failed_revision)
+    run_id = api.start(api.create(template), **inputs)
+    analysis = current_review(api, run_id, "analyze_review")
+    approved = "分析通过：保持海雾。"
+    review_action(api, analysis, "analyze_review", "approve", feedback=approved)
+    initial = current_review(api, run_id, "plan_review")
+    original = attempts(initial, "plan")[-1]
+    revised_chapter = book.patch("chapters", chapter, tags=["正文未改，仅版本变动"])
+    review_action(api, initial, "plan_review", "revise", feedback=failure_marker)
+    failed = api.wait(run_id, "failed")
+    [old, failed_attempt] = attempts(failed, "plan")
+    assert old == original
+    assert read_versions(failed, "plan")[chapter["id"]] == revised_chapter["version"]
+    assert old["metadata"]["resources"] != failed_attempt["metadata"]["resources"]
+    prompt = provider.turns[-1]["text"]
+    assert all(part in prompt for part in (revised_chapter["body"], original["output"], approved, failure_marker))
+    assert "修订本会话上一轮交付的同一稿件" not in prompt
+    assert api.control(run_id, "retry", node_id="plan").status_code == 409
+
+    latest = book.patch("chapters", revised_chapter, body="确认重试前又保存的新原文")
+    accept(api.control(run_id, "retry", node_id="plan", attempt_id=failed_attempt["id"], confirm_side_effects=True))
+    retried = current_review(api, run_id, "plan_review")
+    [old, preserved_failure, retried_attempt] = attempts(retried, "plan")
+    assert old == original and preserved_failure == failed_attempt
+    assert retried_attempt["session_id"] == original["session_id"]
+    assert read_versions(retried, "plan")[chapter["id"]] == latest["version"]
+    prompt = provider.turns[-1]["text"]
+    assert all(part in prompt for part in (latest["body"], original["output"], approved, failure_marker))
+    assert revised_chapter["body"] not in prompt
+    assert attempts(retried, "plan_review")[0] == attempts(failed, "plan_review")[0]
+    approve(api, run_id, "plan_review", "writer_review", "audit_review")
+    done = api.wait(run_id, "completed")
+    assert artifact_for(api, run_id, "save")["effect"]["target"]["version"] == latest["version"]
+    assert done["nodes"]["start"] == initial["nodes"]["start"]
+
+
+@pytest.mark.parametrize("flag", [None, False, 1], ids=["absent", "false", "not-boolean"])
+def test_chapter_without_explicit_refresh_keeps_start_baseline(workbench, flag):
+    api, book, provider = workbench
+    template, chapter, inputs = chapter_preset(api, book)
+    config = template["nodes"][0]["config"]
+    if flag is None:
+        del config["refresh_resources"]
+    else:
+        config["refresh_resources"] = flag
+    run_id = api.start(api.create(template), **inputs)
+    waiting = current_review(api, run_id, "analyze_review")
+    changed = book.patch("chapters", chapter, body="未开启刷新时另存的新原文")
+    review_action(api, waiting, "analyze_review", "approve")
+    approve(api, run_id, "plan_review", "writer_review", "audit_review")
+    done = api.wait(run_id, "completed")
+    assert all(chapter["body"] in turn["text"] and changed["body"] not in turn["text"] for turn in provider.turns)
+    target = artifact_for(api, run_id, "save")["effect"]["target"]
+    assert target["version"] == chapter["version"]
+    assert done["nodes"]["start"] == waiting["nodes"]["start"]

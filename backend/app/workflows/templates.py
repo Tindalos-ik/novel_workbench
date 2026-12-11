@@ -71,36 +71,46 @@ def flow(project: str, id: str, name: str, description: str, category: str, fiel
 
 def chapter_creation(project: str) -> Definition:
     chapter = arg("chapter")
-    return flow(project, "chapter-writing", "章节创作", "从小说结构与前文到创作方案、一致性审查和正文草稿。", "正文", [
-        field("chapter", "目标章节", "chapter"), field("requirements", "创作要求"), field("word_count", "预计字数", "number", default=2500),
-        field("characters", "相关人物", "character", optional=True, multiple=True),
-        field("settings", "相关设定", "worldbuilding", optional=True, multiple=True),
+    start = start_input(
+        read("book", "读取总纲", "total_outline"),
+        read("volume", "读取分卷大纲", "volume_outline", chapter=chapter),
+        read("chapter_volume", "读取所属分卷", "chapter_volume", chapter=chapter),
+        read("outline", "读取章节细纲", "chapter_outline", chapter=chapter),
+        read("preceding", "读取前三章", "previous_chapters", chapter=chapter, count=3),
+        read("original", "读取当前正文", "chapter", chapter=chapter),
+    )
+    start.config["refresh_resources"] = True
+    context = {
+        "总纲": read_ref("book", "content"), "分卷正文": read_ref("chapter_volume", "content"),
+        "分卷大纲": read_ref("volume", "content"), "章节细纲": read_ref("outline", "content"),
+        "前文": read_ref("preceding", "content"), "当前正文": read_ref("original", "content"),
+    }
+    return flow(project, "chapter-writing", "章节创作", "逐级确认剧情分析、创作方案、章节正文和一致性审查后保存正文草稿。", "正文", [
+        field("chapter", "目标章节", "chapter"),
+        field("requirements", "创作要求", optional=True, default="遵循大纲与前文，完成目标章节。"),
+        field("word_count", "预计字数", "number", optional=True, default=2500),
     ],
-        start_input(
-            read("book", "读取总纲", "total_outline"), read("volume", "读取分卷大纲", "volume_outline", chapter=chapter),
-            read("outline", "读取章节细纲", "chapter_outline", chapter=chapter),
-            read("preceding", "读取前三章", "previous_chapters", chapter=chapter, count=3),
-            selected("characters", "读取相关人物", "characters"), selected("world", "读取相关设定", "settings"),
-            read("original", "读取当前正文", "chapter", chapter=chapter),
-        ),
-        agent("analyze", "分析剧情目标与约束", "分析本章必须达成的剧情目标、转折、承接关系和不得违反的约束。", {
-            "总纲": read_ref("book", "content"), "分卷大纲": read_ref("volume", "content"), "章节细纲": read_ref("outline", "content"),
-            "前文": read_ref("preceding", "content"), "人物": read_ref("characters", "content"), "设定": read_ref("world", "content"), "要求": arg("requirements"),
+        start,
+        agent("analyze", "分析剧情目标与约束", "分析本章必须达成的剧情目标、转折、承接关系和不得违反的约束。人物与设定以小说资料为准，无需作者另选。", {
+            **context, "要求": arg("requirements"),
         }),
+        review("analyze_review", "审阅剧情分析", "analyze", resources=read_ref("outline", "resources")),
         agent("plan", "生成创作方案", "设计本章节的场景、视角、冲突、节奏和章末钩子。", {
-            "剧情约束": ref("analyze"), "要求": arg("requirements"), "预计字数": arg("word_count"),
+            **context, "确认剧情约束": ref("analyze_review"), "要求": arg("requirements"), "预计字数": arg("word_count"),
         }),
         review("plan_review", "审阅创作方案", "plan", resources=read_ref("outline", "resources")),
         agent("writer", "创作正文草稿", "按作者确认的方案撰写章节正文，不附创作说明。", {
-            "确认方案": ref("plan_review"), "前文": read_ref("preceding", "content"), "当前正文": read_ref("original", "content"),
-            "人物": read_ref("characters", "content"), "设定": read_ref("world", "content"), "预计字数": arg("word_count"),
+            **context, "确认剧情约束": ref("analyze_review"), "确认方案": ref("plan_review"), "预计字数": arg("word_count"),
         }),
-        agent("audit", "检查剧情、人物与设定一致性", "生成简洁的审查报告，分别列出剧情、人物和世界观问题，引用具体证据。", {
-            "正文草稿": ref("writer"), "剧情约束": ref("analyze"), "人物": read_ref("characters", "content"), "设定": read_ref("world", "content"),
-        }),
-        review("draft_review", "审阅正文与审查报告", "writer", reference={"原正文": read_ref("original", "content"), "一致性报告": ref("audit")},
+        review("writer_review", "审阅章节正文", "writer", reference=read_ref("original", "content"),
                resources=read_ref("original", "resources")),
-        output("章节草稿", "chapter_draft", "draft_review", mode="update", target=read_ref("original", "resources.0")),
+        agent("audit", "检查剧情、人物与设定一致性", "生成简洁的审查报告，分别列出剧情、人物和世界观问题，引用具体证据。只审查，不重写或替换已确认的正文。", {
+            **context, "确认正文": ref("writer_review"), "确认剧情约束": ref("analyze_review"), "确认方案": ref("plan_review"),
+        }),
+        review("audit_review", "审阅一致性报告", "audit",
+               reference={"确认正文": ref("writer_review"), "原正文": read_ref("original", "content")},
+               resources=read_ref("original", "resources")),
+        output("章节草稿", "chapter_draft", "writer_review", mode="update", target=read_ref("original", "resources.0")),
     )
 
 

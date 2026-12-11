@@ -42,6 +42,7 @@ export function Inspector({ resource, parent, words, close }: { resource: Resour
       <dt>类型</dt><dd>{kindLabel[resource.kind]}</dd>
       <dt>字数</dt><dd>{words}</dd>
       {parent && <><dt>上级资源</dt><dd>{parent.title}</dd></>}
+      <dt>文件路径</dt><dd><code>{resource.path}</code></dd>
       <dt>标签</dt><dd>{resource.tags.length ? resource.tags.join('、') : '无标签'}</dd>
       <dt>创建时间</dt><dd>{formatTime.format(new Date(resource.created_at))}</dd>
       <dt>磁盘更新时间</dt><dd>{formatTime.format(new Date(resource.updated_at))}</dd>

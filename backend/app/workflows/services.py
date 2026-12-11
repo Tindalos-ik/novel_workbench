@@ -63,11 +63,9 @@ def _refs(value):
     return value if isinstance(value, list) else ([] if value is None else [value])
 
 
-def _item(resources, group, entry):
-    doc = entry.document
-    return dict(collection=group.value, id=doc.id, title=doc.title, kind=doc.kind,
-                path=entry.path.relative_to(resources.repo.root).as_posix(), version=entry.revision,
-                parent_id=doc.parent_id, meta=doc.meta, tags=doc.tags, order=doc.order)
+def _item(group, entry):
+    return dict(collection=group.value, **entry.document.model_dump(mode="json", exclude={"body"}),
+                path=entry.relative_path, version=entry.revision)
 
 
 def _order(entry):
@@ -261,7 +259,7 @@ class WorkflowServices:
             raise invalid("仅摘要选项必须为布尔值。")
         records = []
         for group, entry in _select(resources, config, inputs):
-            record = _item(resources, group, entry)
+            record = _item(group, entry)
             if summary:
                 available = entry.document.meta.get("summary")
                 record["summary_available"] = isinstance(available, str) and bool(available.strip())
@@ -468,8 +466,10 @@ class WorkflowServices:
         if revision is not None:
             prior = preceding.get("metadata", {})
             compact = meta.get("compact_revision_prompt")
+            bound = meta.get("bound_resource_versions")
             # Runtime also verifies the native ID returned by the provider before sending any prompt.
             if (compact and not refs and revision["same_output"] and prior.get("draft_prompt_digest") == digest
+                    and (bound is None or prior.get("resources") == bound)
                     and prior.get("native_session_id") == row["native_id"]
                     and store.is_latest_completed_task(row["id"], preceding.get("task_id"))):
                 prompt = compact
@@ -593,7 +593,7 @@ class WorkflowServices:
             receipt.update(id=key, version=version(_draft_bytes(artifact)))
             if ref is not None:
                 target = _ref(ref)
-                receipt["resource"] = _item(resources, target[0], resources.require(*target))
+                receipt["resource"] = _item(target[0], resources.require(*target))
             return receipt
         try:
             if mode == "create":
@@ -694,7 +694,7 @@ class WorkflowServices:
         group, key = C(receipt["collection"]), receipt["id"]
         previous = resources.find(group, key)
         if previous is not None and previous.revision == receipt["version"]:
-            return dict(mode=mode, resource=_item(resources, group, previous))
+            return dict(mode=mode, resource=_item(group, previous))
         if (previous.revision if previous else None) != receipt["base_version"]:
             raise WorkbenchError(409, "目标资源在准备写入后已修改或删除；本次未写入。请重新加载后核对。")
         document = Document.model_validate(receipt["document"])
@@ -702,4 +702,4 @@ class WorkflowServices:
             written = resources.commit_document(group, document, previous=previous)
         except FileExistsError:
             raise conflict() from None
-        return dict(mode=mode, resource=_item(resources, group, written))
+        return dict(mode=mode, resource=_item(group, written))

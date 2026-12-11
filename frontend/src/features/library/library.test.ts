@@ -4,7 +4,7 @@ import { editPatch, folderOptions, listRows, matches, nextOrder, readCorpusFile,
 
 function record(id: string, kind: Resource['kind'], fields: Partial<Resource> = {}): Resource {
   return {
-    id, kind, title: id, parent_id: null, order: 0, body: '', meta: {}, tags: [], version: '1',
+    id, kind, title: id, parent_id: null, order: 0, body: '', meta: {}, tags: [], path: `worldbuilding/${id}.md`, version: '1',
     created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z', words: 0, ...fields,
   }
 }

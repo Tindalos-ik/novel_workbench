@@ -20,6 +20,7 @@ export interface Resource {
   body: string
   meta: Record<string, unknown>
   tags: string[]
+  path: string
   version: string
   created_at: string
   updated_at: string

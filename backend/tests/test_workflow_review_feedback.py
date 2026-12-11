@@ -1,7 +1,10 @@
+from itertools import combinations
+
 import pytest
 from fastapi.testclient import TestClient
 
 from app.agents import DriverError
+from app.workflows.templates import chapter_creation
 from conftest import Book
 from workflow_fixtures import WorkflowAPI, definition, edge, input_field, node, ref, scripted_app
 
@@ -232,46 +235,137 @@ def test_retry_of_returned_agent_keeps_both_feedback_sources(workbench, monkeypa
     assert "最终独立审查" in feedback_from(provider.turns[-1], approved, revise)
 
 
-def test_copied_chapter_preset_keeps_compact_revision_and_sends_notes_to_independent_audit(workbench):
+CHAPTER_STAGES = ("analyze", "plan", "writer", "audit")
+
+
+def test_chapter_preset_exposes_four_separate_review_stages():
+    preset = chapter_creation("book")
+    assert [(field.id, field.type) for field in preset.inputs if field.required] == [("chapter", "chapter")]
+    nodes = {step.id: step for step in preset.nodes}
+    route = ["start", *(part for stage in CHAPTER_STAGES for part in (stage, f"{stage}_review")), "save", "end"]
+    assert set(nodes) == set(route)
+    assert {(edge.source, edge.target) for edge in preset.edges} == set(zip(route, route[1:]))
+    assert nodes["start"].config["refresh_resources"] is True
+
+    keys = set()
+    for stage in CHAPTER_STAGES:
+        draft, review = nodes[stage], nodes[f"{stage}_review"]
+        assert (draft.type, review.type, review.config["revision_node"]) == ("agent", "review", stage)
+        assert draft.config["session"] == "shared"
+        assert draft.config["revision_prompt"].strip()
+        key = draft.config["session_key"]
+        assert key.strip() and key not in keys
+        keys.add(key)
+
+    # Positions are card origins; the preset cards occupy at least 174 × 65 px in the editor.
+    for left, right in combinations(preset.nodes, 2):
+        assert (abs(left.position.x - right.position.x) >= 174
+                or abs(left.position.y - right.position.y) >= 65), (left.id, right.id)
+
+
+@pytest.mark.parametrize("decision", ["approve", "edit"])
+def test_copied_chapter_preset_passes_reviewed_material_and_saves_only_reviewed_prose(workbench, decision):
     api, book, provider = workbench
     api.agent("PUT", "/preferences?scope=project", {"defaultProvider": provider.id})
-    volume = book.create("volumes", "volume", "潮汐卷")
-    original = "旧稿全文：潮水先拍打北岸。\n" * 16
-    chapter = book.create("chapters", "chapter", parent_id=volume["id"], body=original)
+    earlier = book.create("volumes", "volume", "旧卷", order=1)
+    volume = book.create("volumes", "volume", "潮汐卷", order=2, body="分卷正文：船队搁浅。")
+    old = book.create("chapters", "chapter", "更早一章", parent_id=earlier["id"], order=1, body="不应读取的前文。")
+    preceding = [
+        book.create("chapters", "chapter", f"前文 {index}", parent_id=parent["id"], order=index, body=body)
+        for index, (parent, body) in enumerate((
+            (earlier, "前文：修好木桨。"), (volume, "前文：灯塔熄灭。"), (volume, "前文：渡船返航。"),
+        ), start=2)
+    ]
+    chapter = book.create("chapters", "chapter", parent_id=volume["id"], order=5,
+                          body="旧稿全文：潮水先拍打北岸。\n" * 16)
+    original = chapter["body"]
+    target = ref("chapters", chapter)
+
+    def outline(scope, body, target=None):
+        return book.create("outlines", "outline", body=body, meta={"scope": scope, "target_id": target})
+
+    resources = {
+        "book": [outline("book", "总纲：寻找失踪的向导。")],
+        "volume": [outline("volume", "卷纲：抵达雾港。", volume["id"])],
+        "chapter_volume": [volume],
+        "outline": [outline("chapter", "细纲：夜里穿过栈桥。", chapter["id"])],
+        "preceding": preceding,
+        "original": [chapter],
+    }
     preset = next(item for item in api.call("GET", "/templates") if item["id"] == "chapter-writing")
     graph = api.create({**preset, "name": "作者复制的章节创作"})
-    plan_revision = ("plan_review", "把主角第一次见面放在栈桥。")
-    plan_approval = ("plan_review", "方案通过，但必须保留北风。")
-    draft_revision = ("draft_review", "用退潮取代涨潮。")
-    original_requirements = "长篇要求：章节末尾不揭穿向导。\n" * 35
-    run_id = api.start(graph, chapter=ref("chapters", chapter), requirements=original_requirements)
-    initial = api.wait(run_id, "waiting_review")
-    initial_plan = feedback_from(provider.turns[-1])
-    assert original_requirements.strip() in initial_plan
-    plan_sid = provider.turns[-1]["native_id"]
-    submit(api, initial, "plan_review", "revise", feedback=plan_revision[1])
-    plan = api.wait(run_id, "waiting_review")
-    compact = feedback_from(provider.turns[-1], plan_revision)
-    assert plan_sid == provider.turns[-1]["native_id"]
-    assert "修订本会话上一轮交付的同一稿件" in compact
-    assert "长篇要求：" not in compact and "稳定草稿" not in compact
-    submit(api, plan, "plan_review", feedback=plan_approval[1])
-    drafts = api.wait(run_id, "waiting_review")
-    writer, audit = provider.turns[-2:]
-    assert original.strip() in feedback_from(writer, plan_revision, plan_approval)
-    assert drafts["nodes"]["writer"]["output"] in feedback_from(audit, plan_revision, plan_approval)
-    submit(api, drafts, "draft_review", "revise", feedback=draft_revision[1])
-    revised = api.wait(run_id, "waiting_review")
-    new_writer, new_audit = provider.turns[-2:]
-    writer_prompt = feedback_from(new_writer, plan_revision, plan_approval, draft_revision)
-    assert "修订本会话上一轮交付的同一稿件" in writer_prompt
-    assert "旧稿全文：" not in writer_prompt and "稳定草稿" not in writer_prompt
-    assert new_writer["native_id"] == writer["native_id"]
-    assert new_audit["native_id"] not in {writer["native_id"], audit["native_id"], plan_sid}
-    assert revised["nodes"]["writer"]["output"] in feedback_from(new_audit, plan_revision, plan_approval, draft_revision)
-    edited = "作者最后改定的正版候选。\n"
-    submit(api, revised, "draft_review", "edit", feedback="批准后只保留作者填写的正文。", content=edited)
+    missing = api.request("POST", f"/{graph['id']}/runs", {"inputs": {}})
+    assert missing.status_code == 422 and "目标章节" in missing.json()["detail"]
+    requirements = "长篇要求：章节末尾不揭穿向导。\n" * 35
+    inputs = {"requirements": requirements} if decision == "edit" else {}
+    run_id = api.start(graph, chapter=target, **inputs)
+    waiting = api.wait(run_id, "waiting_review")
+    bundle = waiting["nodes"]["start"]["output"]["resources"]
+    assert {name: [(item["id"], item["version"]) for item in group["resources"]]
+            for name, group in bundle.items()} == {
+        name: [(item["id"], item["version"]) for item in group] for name, group in resources.items()
+    }
+    resource_bodies = [item["body"].strip() for group in resources.values() for item in group]
+    original_resources = bundle["original"]["resources"]
+    notes, sessions, accepted, replaced = [], set(), {}, []
+
+    for index, stage in enumerate(CHAPTER_STAGES):
+        review_id = f"{stage}_review"
+        review = waiting["nodes"][review_id]["review"]
+        assert review["content"] == waiting["nodes"][stage]["output"]
+        assert len(provider.turns) == 2 * index + 1
+        first = provider.turns[-1]
+        prompt = feedback_from(first, *notes)
+        if inputs and stage in ("analyze", "plan"):
+            assert requirements.strip() in prompt
+        assert all(body in prompt for body in resource_bodies)
+        assert old["body"] not in prompt
+        assert all(content in prompt for content in accepted.values())
+        assert all(content not in prompt for content in replaced)
+        assert first["native_id"] not in sessions
+        sessions.add(first["native_id"])
+
+        revision = (review_id, f"作者退回 {stage}：请重查潮汐。")
+        submit(api, waiting, review_id, "revise", feedback=revision[1])
+        notes.append(revision)
+        revised = api.wait(run_id, "waiting_review")
+        assert len(provider.turns) == 2 * index + 2
+        second = provider.turns[-1]
+        compact = feedback_from(second, *notes)
+        assert second["native_id"] == first["native_id"]
+        assert "修订本会话上一轮交付的同一稿件" in compact
+        assert "旧稿全文：" not in compact and "长篇要求：" not in compact and "稳定草稿" not in compact
+        current = revised["nodes"][review_id]["review"]
+        assert current["content"] == revised["nodes"][stage]["output"] != review["content"]
+        if stage == "writer":
+            assert current["reference"] == original and current["resources"] == original_resources
+        if stage == "audit":
+            assert current["reference"] == {"确认正文": accepted["writer"], "原正文": original}
+            assert current["resources"] == original_resources
+            assert api.call("GET", f"/artifacts?execution_id={run_id}") == []
+            assert book.get("chapters", chapter) == chapter
+
+        acceptance = (review_id, f"作者确认 {stage}：请保留北风。")
+        if decision == "edit":
+            accepted[stage] = f"作者改定的 {stage} 内容。\n"
+            replaced.append(current["content"])
+            submit(api, revised, review_id, decision, content=accepted[stage], feedback=acceptance[1])
+        else:
+            accepted[stage] = current["content"]
+            submit(api, revised, review_id, decision, feedback=acceptance[1])
+        notes.append(acceptance)
+        if stage != "audit":
+            waiting = api.wait(run_id, "waiting_review")
+
     done = api.wait(run_id, "completed")
-    assert done["result"]["output"] == {"content": edited}
+    audit = done["nodes"]["audit_review"]
+    assert audit["output"] == accepted["audit"]
+    assert [attempt["reviewer_feedback"] for attempt in audit["attempts"]] == [revision[1], acceptance[1]]
+    assert done["result"]["output"] == {"content": accepted["writer"]}
     [artifact] = api.call("GET", f"/artifacts?execution_id={run_id}")
-    assert artifact["content"] == edited and book.get("chapters", chapter)["body"] == original
+    assert artifact["type"] == "chapter_draft" and artifact["status"] == "draft"
+    assert artifact["content"] == accepted["writer"] != accepted["audit"]
+    assert artifact["effect"]["target"] == {**target, "version": chapter["version"]}
+    assert book.get("chapters", chapter) == chapter
+    api.call("POST", f"/artifacts/{artifact['id']}/apply", {"confirmed": True})
+    assert book.get("chapters", chapter)["body"].strip() == accepted["writer"].strip()

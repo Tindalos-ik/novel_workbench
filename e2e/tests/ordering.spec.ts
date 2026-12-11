@@ -3,7 +3,7 @@ import { basename, dirname, join } from 'node:path';
 import { test, expect } from '../fixtures/application.js';
 import { projectFor } from '../fixtures/project.js';
 import { chapters, createChapter, createResource, createVolume, resource, resourceAction } from '../fixtures/resources.js';
-import { documents } from '../fixtures/storage.js';
+import { documents, readMarkdown } from '../fixtures/storage.js';
 import { button, dialog, drag, editor, submit, text, writeBody } from '../fixtures/ui.js';
 
 test('拖拽重排分卷及章节并跨卷移动；三层大纲落盘，章节更名后仍能双向跳转', async ({ page, app }) => {
@@ -45,6 +45,10 @@ test('拖拽重排分卷及章节并跨卷移动；三层大纲落盘，章节�
   expect(outline?.metadata.meta).toEqual({ scope: 'chapter', target_id: original.metadata.id });
   await button(page, '打开章节：序幕').click();
   await expect(editor(page)).toHaveText('第一束光穿过舷窗。');
+  await button(page, '展开文档属性').click();
+  const inspector = page.getByRole('complementary').filter({ has: page.getByRole('heading', { name: '文档属性' }) });
+  const chapterPath = (volumeId: string) => `chapters/${volumeId}/${basename(original.path)}`;
+  await expect(inspector.getByText(chapterPath(sourceVolumeId), { exact: true })).toBeVisible();
 
   const side = chapters(page);
   await drag(page, button(side, '拖动 风向'), resource(page, '序幕'));
@@ -54,10 +58,12 @@ test('拖拽重排分卷及章节并跨卷移动；三层大纲落盘，章节�
   expect(Number(reordered.find(file => file.metadata.title === '风向')?.metadata.order)).toBeLessThan(Number(reordered.find(file => file.metadata.id === original.metadata.id)?.metadata.order));
 
   await drag(page, button(side, '拖动 序幕'), resource(page, '返航卷'));
-  await expect.poll(async () => (await documents(root, 'chapters')).find(file => file.metadata.id === original.metadata.id)?.path)
-    .toBe(join(root, 'chapters', targetVolumeId, basename(original.path)));
   await expect(resource(page, '远岸')).toHaveAccessibleName(/^第 1 章/);
   await expect(resource(page, '序幕')).toHaveAccessibleName(/^第 2 章/);
+  await expect(inspector.getByText(chapterPath(targetVolumeId), { exact: true })).toBeVisible();
+  await expect(inspector.getByText(chapterPath(sourceVolumeId), { exact: true })).toHaveCount(0);
+  const movedPath = join(root, 'chapters', targetVolumeId, basename(original.path));
+  expect((await readMarkdown(movedPath)).metadata.id).toBe(original.metadata.id);
   await drag(page, button(side, '拖动 返航卷'), resource(page, '破晓卷'));
   await expect(resource(page, '返航卷')).toHaveAccessibleName(/^第 1 卷/);
   await expect(resource(page, '破晓卷')).toHaveAccessibleName(/^第 2 卷/);
@@ -68,20 +74,34 @@ test('拖拽重排分卷及章节并跨卷移动；三层大纲落盘，章节�
   await text(rename, '标题').fill('初光');
   await submit(rename, '重命名');
   await resource(page, '初光').click();
+  const chapterLinks = page.locator('.document-links');
+  await expect(button(chapterLinks, '返航卷')).toBeVisible();
+  await expect(button(chapterLinks, '破晓卷')).toHaveCount(0);
+  await button(chapterLinks, '返航卷').click();
+  await expect(inspector.getByText(`chapters/${targetVolumeId}/volume.json`, { exact: true })).toBeVisible();
+  await resource(page, '初光').click();
+  await writeBody(page, '初光', '航灯照亮返航的水道。');
+  await expect.poll(async () => (await documents(root, 'chapters')).find(file => file.metadata.id === original.metadata.id)?.body.trim())
+    .toBe('航灯照亮返航的水道。');
   await button(page, '打开章节细纲').click();
   await expect(editor(page)).toHaveText('找到启程的理由。');
+  await expect(inspector.getByText(`outlines/chapter/${basename(outline!.path)}`, { exact: true })).toBeVisible();
+  await expect(button(page, '打开章节：序幕')).toHaveCount(0);
+  await writeBody(page, '序幕节点', '找到返航的理由。');
+  await expect.poll(async () => (await documents(root, 'outlines')).find(file => file.metadata.id === outline?.metadata.id)?.body.trim())
+    .toBe('找到返航的理由。');
   await button(page, '打开章节：初光').click();
-  await expect(editor(page)).toHaveText('第一束光穿过舷窗。');
+  await expect(editor(page)).toHaveText('航灯照亮返航的水道。');
+  await expect(inspector.getByText(chapterPath(targetVolumeId), { exact: true })).toBeVisible();
   expect((await documents(root, 'chapters')).find(file => file.metadata.id === original.metadata.id)?.metadata.title).toBe('初光');
   expect((await documents(root, 'outlines')).find(file => file.metadata.id === outline?.metadata.id)?.metadata.meta).toMatchObject({ target_id: original.metadata.id });
 
   await createVolume(page, '空卷');
   await drag(page, button(side, '拖动 初光'), resource(page, '空卷'));
   await expect(resource(page, '初光')).toHaveAccessibleName(/^第 1 章 · 初光/);
-  await expect.poll(async () => {
-    const moved = (await documents(root, 'chapters')).find(file => file.metadata.id === original.metadata.id);
-    if (!moved || basename(dirname(moved.path)) === targetVolumeId) return null;
-    const volume = JSON.parse(await readFile(join(dirname(moved.path), 'volume.json'), 'utf8'));
-    return { volume: volume.title, order: moved.metadata.order };
-  }).toEqual({ volume: '空卷', order: 0 });
+  const moved = (await documents(root, 'chapters')).find(file => file.metadata.id === original.metadata.id)!;
+  const volume = JSON.parse(await readFile(join(dirname(moved.path), 'volume.json'), 'utf8'));
+  expect({ volume: volume.title, order: moved.metadata.order }).toEqual({ volume: '空卷', order: 0 });
+  await resource(page, '初光').click();
+  await expect(inspector.getByText(chapterPath(basename(dirname(moved.path))), { exact: true })).toBeVisible();
 });

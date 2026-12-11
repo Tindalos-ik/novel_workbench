@@ -1,11 +1,17 @@
 import asyncio
+from contextlib import closing
+from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app.errors import WorkbenchError
+from app.main import create_app
 from app.workflows.context import ExecutionContext
-from app.workflows.definition import Node
+from app.workflows.definition import Definition, Node
 from app.workflows.nodes import execute
+from app.workflows.store import WorkflowStore
+from conftest import Book
 from workflow_fixtures import WorkflowAPI, definition, input_field, node, ref
 
 
@@ -92,9 +98,9 @@ def test_workflow_reads_project_structure_and_resource_ids(client, book):
     t, e, s = ref("foreshadowing", thread), ref("timelines", event), ref("corpus", excerpt)
     presets = {
         "chapter-writing": (
-            dict(chapter=c, requirements="夜访", characters=[p], settings=[w]),
-            dict(book=[book_outline], volume=[current_volume_outline], outline=[current_outline], preceding=[previous_chapter],
-                 characters=[person], world=[setting], original=[chapter])),
+            dict(chapter=c),
+            dict(book=[book_outline], volume=[current_volume_outline], chapter_volume=[current], outline=[current_outline],
+                 preceding=[previous_chapter], original=[chapter])),
         "chapter-outline": (
             dict(chapter=c, volume=v, requirements="梳理转折", characters=[p], settings=[w]),
             dict(book=[book_outline], volume=[current_volume_outline], neighbors=[previous_outline, next_outline],
@@ -121,10 +127,154 @@ def test_workflow_reads_project_structure_and_resource_ids(client, book):
         reader = definition(name=preset["name"], inputs=preset["inputs"],
                             outputs={"bundle": "{{nodes.start.output.resources}}"})
         reader["nodes"][0] = start
-        result = api.wait(api.start(api.create(reader), **inputs), "completed")["result"]["outputs"]["bundle"]
+        saved = api.create(reader)
+        if preset["id"] == "chapter-writing":
+            rejected = api.call("POST", f"/{saved['id']}/runs", {"inputs": {**inputs, "volume": v}}, status=422)
+            assert "未定义的工作流输入：volume" in rejected["detail"]
+        result = api.wait(api.start(saved, **inputs), "completed")["result"]["outputs"]["bundle"]
         assert list(result) == list(expected), preset["id"]
         assert {key: [(record["id"], record["version"]) for record in group["resources"]] for key, group in result.items()} == {
             key: [(record["id"], record["version"]) for record in group] for key, group in expected.items()}, preset["id"]
+
+
+def test_chapter_readers_follow_current_parent_order_and_outline_targets(client, book):
+    earlier = book.create("volumes", "volume", "甲卷", body="甲卷正文。")
+    book.create("volumes", "volume", "空卷")
+    later = book.create("volumes", "volume", "乙卷", body="乙卷正文。")
+
+    def chapter(volume, title, body, **fields):
+        return book.create("chapters", "chapter", title, parent_id=volume["id"], body=body, **fields)
+
+    def outline(scope, target, body):
+        return book.create("outlines", "outline", body=body, meta={"scope": scope, "target_id": target}, tags=["大纲"])
+
+    opening = chapter(earlier, "开场", "甲卷开场。\n")
+    before = chapter(earlier, "中段", "甲卷中段。\n")
+    last = chapter(earlier, "末章", "甲卷末章。\n" * 420 + "末章尾句。\n")
+    target = chapter(later, "开场", "目标正文。\n", tags=["主线"])
+    following = chapter(later, "随后", "乙卷随后。\n")
+    finale = chapter(later, "结局", "乙卷结局。\n")
+    epilogue = chapter(later, "尾声", "乙卷尾声。\n")
+    api = WorkflowAPI(client, book.project["id"])
+    graph = definition(inputs=[input_field("chapter", "chapter")])
+    graph["nodes"][0]["config"]["resources"] = [
+        dict(id="total_outline", name="总纲", selector="total_outline"),
+        *(dict(id=selector, name=selector, selector=selector, chapter="{{inputs.chapter}}", **options)
+          for selector, options in [
+              ("chapter_volume", {}), ("volume_outline", {}), ("chapter_outline", {}),
+              ("previous_chapters", {"count": 3}), ("chapter", {}),
+          ]),
+    ]
+    saved = api.create(graph)
+    chapter_ref = ref("chapters", target)
+
+    def read():
+        run = api.wait(api.start(saved, chapter=chapter_ref), "completed")
+        return run["nodes"]["start"]["output"]["resources"]
+
+    def expect_records(result, collection, *documents):
+        assert result["resources"] == [
+            {"collection": collection, "content": doc["body"],
+             **{key: value for key, value in doc.items() if key not in ("body", "words")}}
+            for doc in documents
+        ]
+        if len(documents) == 1:
+            assert result["content"] == documents[0]["body"]
+
+    empty = {"content": "", "resources": []}
+    missing = read()
+    assert missing["total_outline"] == missing["volume_outline"] == missing["chapter_outline"] == empty
+
+    total = outline("book", None, "总纲正文。\n")
+    earlier_outline = outline("volume", earlier["id"], "甲卷大纲正文。\n")
+    later_outline = outline("volume", later["id"], "乙卷大纲正文。\n")
+    detail = outline("chapter", target["id"], "目标细纲。\n")
+    initial = read()
+    expect_records(initial["total_outline"], "outlines", total)
+    expect_records(initial["chapter_volume"], "volumes", later)
+    expect_records(initial["volume_outline"], "outlines", later_outline)
+    expect_records(initial["chapter_outline"], "outlines", detail)
+    expect_records(initial["previous_chapters"], "chapters", opening, before, last)
+    expect_records(initial["chapter"], "chapters", target)
+
+    moved = book.patch("chapters", target, parent_id=earlier["id"], order=512)
+    edited = book.patch("chapters", moved, title="新开场", body="移动后编辑的正文。\n")
+    earlier = book.patch("volumes", earlier, title="改名甲卷", order=4096)
+    book.patch("chapters", epilogue, order=512)
+    detail = book.patch("outlines", detail, title="新细纲", body="编辑后的细纲。\n")
+    assert edited["id"] == target["id"]
+    assert len({edited["version"], moved["version"], target["version"]}) == 3
+    assert edited["path"] == f"chapters/{earlier['id']}/{target['id']}.md"
+    assert (book.root / edited["path"]).is_file() and not (book.root / target["path"]).exists()
+
+    refreshed = read()
+    expect_records(refreshed["chapter_volume"], "volumes", earlier)
+    expect_records(refreshed["volume_outline"], "outlines", earlier_outline)
+    expect_records(refreshed["chapter_outline"], "outlines", detail)
+    expect_records(refreshed["previous_chapters"], "chapters", following, finale, opening)
+    expect_records(refreshed["chapter"], "chapters", edited)
+
+    book.patch("outlines", detail, meta={"scope": "chapter", "target_id": before["id"]})
+    assert read()["chapter_outline"] == empty
+
+
+def test_pending_legacy_snapshots_keep_implicit_volume_priority(tmp_path):
+    state = tmp_path / "state"
+    with TestClient(create_app(state), base_url="http://127.0.0.1") as client:
+        book = Book(client, tmp_path / "小说")
+        project = book.project["id"]
+        first = book.create("volumes", "volume", "前卷")
+        selected = book.create("volumes", "volume", "输入分卷")
+        parent = book.create("volumes", "volume", "章节所属卷")
+        last = book.create("chapters", "chapter", "前卷末章", parent_id=first["id"], body="承接前文。")
+        target = book.create("chapters", "chapter", "目标章", parent_id=parent["id"])
+        outlines = {
+            volume["id"]: book.create("outlines", "outline", body=volume["title"],
+                                      meta={"scope": "volume", "target_id": volume["id"]})
+            for volume in (first, selected, parent)
+        }
+        api = WorkflowAPI(client, project)
+        graph = definition(inputs=[input_field("chapter", "chapter"), input_field("volume", "volume")])
+        graph["nodes"][0]["config"]["resources"] = [
+            dict(id="outline", name="隐式分卷大纲", selector="volume_outline", chapter="{{inputs.chapter}}"),
+            dict(id="previous", name="隐式上一卷", selector="previous_volume", chapter="{{inputs.chapter}}"),
+            dict(id="explicit", name="显式分卷大纲", selector="volume_outline", volume=ref("volumes", parent),
+                 chapter="{{inputs.chapter}}"),
+        ]
+        custom = api.create(graph)
+        copied = api.create({**custom, "name": "复制的旧工作流"})
+
+    inputs = {"chapter": ref("chapters", target), "volume": ref("volumes", selected)}
+    with closing(WorkflowStore(state)) as store:
+        pending = [store.create_run(project, Definition.model_validate(saved), inputs) for saved in (custom, copied)]
+        assert all(run["nodes"]["start"]["status"] == "pending" for run in pending)
+
+    with TestClient(create_app(state), base_url="http://127.0.0.1") as client:
+        api = WorkflowAPI(client, project)
+        for run in pending:
+            completed = api.wait(run["id"], "completed")
+            results = completed["nodes"]["start"]["output"]["resources"]
+            assert {key: [doc["id"] for doc in result["resources"]] for key, result in results.items()} == {
+                "outline": [outlines[selected["id"]]["id"]],
+                "previous": [first["id"], outlines[first["id"]]["id"], last["id"]],
+                "explicit": [outlines[parent["id"]]["id"]],
+            }
+
+
+def test_duplicate_book_outline_on_disk_is_not_chosen_arbitrarily(client, book):
+    outline = book.create("outlines", "outline", meta={"scope": "book", "target_id": None})
+    path = book.root / outline["path"]
+    duplicate = uuid4().hex
+    path.with_stem(duplicate).write_bytes(path.read_bytes().replace(outline["id"].encode(), duplicate.encode()))
+
+    response = client.get("/api/v1/outlines", headers=book.headers)
+    assert response.status_code == 409 and "只能有一份总纲" in response.json()["detail"]
+
+    api = WorkflowAPI(client, book.project["id"])
+    graph = definition()
+    graph["nodes"][0]["config"]["resources"] = [dict(id="book", name="总纲", selector="total_outline")]
+    failed = api.wait(api.start(api.create(graph)), "failed")
+    assert "只能有一份总纲" in failed["nodes"]["start"]["error"]
 
 
 def test_update_uses_the_revision_read_before_author_review(client, book):
