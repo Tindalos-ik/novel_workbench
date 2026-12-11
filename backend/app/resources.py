@@ -1,12 +1,14 @@
 from collections.abc import Iterable
+from pathlib import Path
 from uuid import uuid4
 
 from .domain import DEPENDENTS, normalize, references, validate_links
 from .errors import WorkbenchError, conflict
+from .files import checked, read_bytes, write_atomic
 from .markdown import count_words
 from .models import Collection as C
 from .models import Document, Resource, ResourceCreate, ResourcePatch, utcnow
-from .repository import ORDER_STEP, Repository, Stored
+from .repository import ID_NAME, ORDER_STEP, Repository, Stored
 
 
 class Resources:
@@ -63,9 +65,13 @@ class Resources:
         return self._response(self.require(collection, key))
 
     def create(self, collection: C, request: ResourceCreate) -> Resource:
+        document = self.plan_create(collection, request, uuid4().hex)
+        return self._response(self.repo.save(collection, document))
+
+    def plan_create(self, collection: C, request: ResourceCreate, key: str) -> Document:
         stamp = utcnow()
         document = Document(**request.model_dump(exclude={"order"}), order=0 if request.order is None else request.order,
-                            id=uuid4().hex, created_at=stamp, updated_at=stamp)
+                            id=key, created_at=stamp, updated_at=stamp)
         document = normalize(collection, document)
         validate_links(collection, document, self.lookup, self.documents)
         if request.order is None:
@@ -74,7 +80,7 @@ class Resources:
             if last is not None:
                 step = 1 if document.kind == "event" else ORDER_STEP
                 document = document.model_copy(update={"order": last + step})
-        return self._response(self.repo.save(collection, document))
+        return document
 
     def update(self, collection: C, key: str, request: ResourcePatch) -> Resource:
         old = self.find(collection, key)
@@ -83,9 +89,35 @@ class Resources:
         changes = request.model_dump(exclude_unset=True, exclude={"version"})
         if not changes:
             return self._response(old)
+        document = self.plan_update(collection, old, changes)
+        return self._response(self.repo.save(collection, document, previous=old))
+
+    def plan_update(self, collection: C, old: Stored, changes: dict) -> Document:
         document = normalize(collection, old.document.model_copy(update={**changes, "updated_at": utcnow()}))
         validate_links(collection, document, self.lookup, self.documents, old.document)
-        return self._response(self.repo.save(collection, document, previous=old))
+        return document
+
+    def commit_document(self, collection: C, document: Document, *, previous: Stored | None = None) -> Stored:
+        validate_links(collection, document, self.lookup, self.documents, previous.document if previous else None)
+        return self.repo.save(collection, document, previous=previous)
+
+    def save_draft(self, key: str, raw: bytes, *, json_format: bool) -> Path:
+        if not ID_NAME(key):
+            raise ValueError("invalid draft ID")
+        directory = self.repo.root / ".workspace" / "workflow-drafts"
+        checked(directory.parent, directory=True)
+        directory.mkdir(exist_ok=True)
+        checked(directory, directory=True)
+        path = directory / (key + (".json" if json_format else ".md"))
+        if not checked(path, directory=False, missing=True):
+            try:
+                write_atomic(path, raw)
+                return path.relative_to(self.repo.root)
+            except FileExistsError:
+                pass
+        if read_bytes(path) != raw:
+            raise conflict()
+        return path.relative_to(self.repo.root)
 
     def delete(self, collection: C, key: str, revision: str) -> None:
         old = self.find(collection, key)

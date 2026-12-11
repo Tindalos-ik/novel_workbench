@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { useBlocker, useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -12,12 +12,16 @@ import { AgentChat } from '../../features/agent/Chat'
 import type { Draft } from '../../features/agent/Composer'
 import { MarkdownPane } from '../../features/editor/MarkdownPane'
 import { countWords } from '../../features/editor/words'
+import { useWorkflowData, WorkflowNotifications, WorkflowPane, WorkflowSidebar } from '../../features/workflows/Workspace'
+import type { WorkflowTab } from '../../features/workflows/Workspace'
+import type { DraftStatus } from '../../features/workflows/Editor'
+import { statusLabel } from '../../features/workflows/model'
 import { explain } from '../../shared/api'
 import { usePrompt } from '../../shared/Prompts'
 import { documentKey, editorId, kindLabel } from '../../shared/resource'
 import type { DocumentRef } from '../../shared/resource'
 import type { Collection, ModuleProps, Project, Resource } from '../../shared/workbench'
-import { agentModule, moduleFor, modulePath, modules } from './modules'
+import { agentModule, moduleFor, modulePath, modules, workflowModule } from './modules'
 import type { ModuleId } from './modules'
 import { Inspector, PanelHeading, ResizeHandle, StatusBar } from './Panels'
 import { useProjectData } from './projectData'
@@ -26,7 +30,7 @@ import type { Tab } from './tabs'
 
 function editBody(resource: Resource) { return resource.kind !== 'category' }
 
-const activity = [...modules, agentModule]
+const activity = [...modules, agentModule, workflowModule]
 const agentPath = (project: string, sid?: string) => `${modulePath(project, 'agent')}${sid ? `?session=${encodeURIComponent(sid)}` : ''}`
 
 export function Workbench({ project, module, settings }: { project: Project; module: ModuleId; settings: (agent?: boolean) => void }) {
@@ -34,6 +38,8 @@ export function Workbench({ project, module, settings }: { project: Project; mod
   const [search] = useSearchParams()
   const client = useQueryClient()
   const inAgent = module === 'agent'
+  const inWorkflow = module === 'workflows'
+  const workflow = useWorkflowData(project.id, inWorkflow)
   const definition = modules.find((item) => item.id === module) ?? modules[0]
   const prefs = usePreferences()
   const ask = usePrompt()
@@ -41,6 +47,14 @@ export function Workbench({ project, module, settings }: { project: Project; mod
   const { resources, results, drafts, connection, invalidate } = projectData
   const allDrafts = useStore(drafts.store)
   const [error, setError] = useState('')
+  const [workflowDrafts, setWorkflowDrafts] = useState<Record<string, DraftStatus>>({})
+  const draftState = useCallback((key: string, state?: DraftStatus) => {
+    setWorkflowDrafts(previous => {
+      if (previous[key] === state) return previous
+      if (state) return { ...previous, [key]: state }
+      const next = { ...previous }; delete next[key]; return next
+    })
+  }, [])
   const [session] = useState(createTabs)
   const [agentDrafts] = useState(() => new Map<string, Draft>())
   const { tabs, active: selection, open: select, close: closeTab } = useStore(session)
@@ -50,8 +64,9 @@ export function Workbench({ project, module, settings }: { project: Project; mod
     if (agentSession.data) select({ sessionId: agentSession.data.id, title: agentSession.data.title })
   }, [agentSession.data, select])
   const chosen = inAgent ? undefined : selection[module]
-  const selected = chosen && !('sessionId' in chosen) ? chosen : undefined
-  const activeKey = agentId ? tabKey({ sessionId: agentId, title: '' }) : selected && documentKey(selected)
+  const selected = chosen && 'collection' in chosen ? chosen : undefined
+  const workflowTab = chosen && 'workflow' in chosen ? chosen : undefined
+  const activeKey = agentId ? tabKey({ sessionId: agentId, title: '' }) : chosen && tabKey(chosen)
   const active = selected ? resources[selected.collection].find((item) => item.id === selected.id) ?? null : null
   const currentDraft = activeKey ? allDrafts[activeKey] : undefined
   const display = active ?? currentDraft?.base ?? null
@@ -71,10 +86,10 @@ export function Workbench({ project, module, settings }: { project: Project; mod
   }, [drafts, results])
   useEffect(() => {
     const before = (event: BeforeUnloadEvent) => {
-      if (Object.keys(drafts.store.getState()).length) { event.preventDefault(); event.returnValue = '' }
+      if (Object.keys(drafts.store.getState()).length || Object.keys(workflowDrafts).length) { event.preventDefault(); event.returnValue = '' }
     }
     const save = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      if (!inWorkflow && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         event.preventDefault()
         if (selected) void drafts.save(selected)
       }
@@ -82,27 +97,35 @@ export function Workbench({ project, module, settings }: { project: Project; mod
     window.addEventListener('beforeunload', before)
     window.addEventListener('keydown', save)
     return () => { window.removeEventListener('beforeunload', before); window.removeEventListener('keydown', save) }
-  }, [drafts, selected])
+  }, [drafts, inWorkflow, selected, workflowDrafts])
 
   const base = '/workbench/' + encodeURIComponent(project.id) + '/'
-  const blocker = useBlocker(({ nextLocation }) => !nextLocation.pathname.startsWith(base) && Object.keys(drafts.store.getState()).length > 0)
+  const blocker = useBlocker(({ nextLocation }) => !nextLocation.pathname.startsWith(base) && (Object.keys(drafts.store.getState()).length > 0 || Object.keys(workflowDrafts).length > 0))
   useEffect(() => {
     if (blocker.state !== 'blocked') return
     void (async () => {
-      if (Object.values(drafts.store.getState()).some((draft) => draft.saving)) {
-        setError('正文正在保存，请等待保存结束再切换项目。'); blocker.reset(); return
+      if (Object.values(drafts.store.getState()).some((draft) => draft.saving) || Object.values(workflowDrafts).includes('saving')) {
+        setError('有内容正在提交，请等待操作完成再切换项目。'); blocker.reset(); return
       }
-      const answer = await ask({ title: '有未保存的正文', description: '离开当前项目会丢弃其未保存草稿。', action: '丢弃并离开', danger: true })
+      const answer = await ask({ title: '有未保存的内容', description: '离开当前项目会丢弃其未保存草稿。', action: '丢弃并离开', danger: true })
       if (answer && !Object.values(drafts.store.getState()).some((draft) => draft.saving)) blocker.proceed()
       else blocker.reset()
     })()
-  }, [ask, blocker, drafts])
+  }, [ask, blocker, drafts, workflowDrafts])
 
   function open(collection: Collection, id: string) {
     const entry = projectData.find({ collection, id })
     select({ collection, id, title: entry?.title ?? '文档' })
     const target = moduleFor(collection)
     if (target !== module) void navigate(modulePath(project.id, target), { flushSync: true })
+  }
+  function openWorkflow(tab: WorkflowTab) {
+    select(tab)
+    if (!inWorkflow) void navigate(modulePath(project.id, 'workflows'))
+  }
+  function openWorkflowSession(sid: string) {
+    select({ sessionId: sid, title: '工作流 Agent 会话' })
+    void navigate(agentPath(project.id, sid))
   }
   function openSession(entry: Session) {
     client.setQueryData(sessionKey(project.id, entry.id), entry)
@@ -118,6 +141,13 @@ export function Workbench({ project, module, settings }: { project: Project; mod
   }
   async function close(tab: Tab) {
     if ('sessionId' in tab) { closeSession(tab.sessionId); return }
+    if ('workflow' in tab) {
+      const state = workflowDrafts[tabKey(tab)]
+      if (state === 'saving') { setError('工作流操作正在提交，请完成后再关闭。'); return }
+      if (state === 'dirty' && !await ask({ title: '关闭未保存的工作流标签？', description: '关闭此标签将丢弃该标签的本地编辑。', action: '丢弃并关闭', danger: true })) return
+      closeTab(tab)
+      return
+    }
     const draft = drafts.get(tab)
     if (draft?.saving) { setError('正在保存正文，请稍后再关闭。'); return }
     if (draft && !await ask({ title: '关闭未保存的文档？', description: '关闭「' + tab.title + '」将丢弃当前草稿。', action: '丢弃并关闭', danger: true })) return
@@ -172,31 +202,38 @@ export function Workbench({ project, module, settings }: { project: Project; mod
             if (!prefs.sidebarOpen) prefs.set({ sidebarOpen: true })
             const recent = selection.agent
             void navigate(id === 'agent' ? agentPath(project.id, recent && 'sessionId' in recent ? recent.sessionId : undefined) : modulePath(project.id, id))
-          }}><Icon size={20} strokeWidth={1.65} /></button>)}</div>
+          }}><Icon size={20} strokeWidth={1.65} />{id === 'workflows' && workflow.alerts.length > 0 && <span className="wf-activity-dot" aria-label={`${workflow.alerts.length} 条工作流通知`} />}</button>)}</div>
         <div className="activity-group activity-bottom">
           <button type="button" className="activity-button" aria-label="切换主题" title="切换主题" onClick={() => prefs.set({ theme: dark ? 'light' : 'dark' })}>{dark ? <Sun size={19} /> : <Moon size={19} />}</button>
           <button type="button" className="activity-button" aria-label="设置" title="设置" onClick={() => settings()}><Settings2 size={20} /></button>
         </div>
       </nav>
-      {prefs.sidebarOpen && <><aside className="work-sidebar" aria-label={inAgent ? 'Agent 会话侧边栏' : '资源侧边栏'}>
-        <PanelHeading side="left" title={inAgent ? agentModule.label : definition.label} close={() => prefs.set({ sidebarOpen: false })} />
+      {prefs.sidebarOpen && <><aside className="work-sidebar" aria-label={inAgent ? 'Agent 会话侧边栏' : inWorkflow ? '工作流侧边栏' : '资源侧边栏'}>
+        <PanelHeading side="left" title={inAgent ? agentModule.label : inWorkflow ? workflowModule.label : definition.label} close={() => prefs.set({ sidebarOpen: false })} />
         <div className="sidebar-scroll">{inAgent ? <AgentSidebar project={project.id} active={agentId} open={openSession} removed={closeSession} settings={() => settings(true)} />
+          : inWorkflow ? <WorkflowSidebar project={project} data={workflow} resources={resources} active={workflowTab} open={openWorkflow} removed={closeTab} isDirty={tab => !!workflowDrafts[tabKey(tab)]} />
           : loading ? <p className="sidebar-empty" role="status">正在读取本地资源…</p>
           : <definition.Sidebar key={module} {...props} wordsFor={wordsFor} />}</div>
       </aside><ResizeHandle side="left" value={prefs.sidebar} update={(sidebar) => prefs.set({ sidebar })} /></>}
-      <main className="work-main" aria-label={inAgent ? 'Agent 聊天工作区' : '文档工作区'}>
+      <main className="work-main" aria-label={inAgent ? 'Agent 聊天工作区' : inWorkflow ? '工作流工作区' : '文档工作区'}>
         <div className="tab-bar">
           {!prefs.sidebarOpen && <button type="button" className="icon-button panel-toggle" aria-label="展开资源侧边栏" title="展开资源侧边栏" onClick={() => prefs.set({ sidebarOpen: true })}><PanelLeftOpen size={17} /></button>}
           <nav className="tabs-scroll" aria-label="已打开的文档">
             {tabs.map((tab) => {
               const key = tabKey(tab)
-              const title = 'sessionId' in tab ? tab.title : resources[tab.collection].find((item) => item.id === tab.id)?.title ?? allDrafts[key]?.base.title ?? tab.title
+              const title = 'sessionId' in tab ? tab.title : 'workflow' in tab
+                ? (tab.workflow === 'definition' ? workflow.definitions.data?.find(entry => entry.id === tab.id)?.name
+                  : tab.workflow === 'run' ? workflow.observer.data?.find(entry => entry.id === tab.id)?.snapshot.name
+                    : workflow.artifacts.data?.find(entry => entry.id === tab.id)?.name) ?? tab.title
+                : resources[tab.collection].find((item) => item.id === tab.id)?.title ?? allDrafts[key]?.base.title ?? tab.title
+              const runStatus = 'workflow' in tab && tab.workflow === 'run' ? workflow.observer.data?.find(run => run.id === tab.id)?.status : undefined
               return <div key={key} className={'document-tab' + (key === activeKey ? ' current' : '')}>
                 <button type="button" className="tab-label" title={title} aria-current={key === activeKey ? 'page' : undefined} onClick={() => {
                   if ('sessionId' in tab) { select(tab); void navigate(agentPath(project.id, tab.sessionId)) }
+                  else if ('workflow' in tab) openWorkflow(tab)
                   else open(tab.collection, tab.id)
                 }}>
-                  {allDrafts[key] && <span title="未保存" aria-label="未保存" className="unsaved-dot" />}{title}
+                  {(allDrafts[key] || workflowDrafts[key] === 'dirty') && <span title="未保存" aria-label="未保存" className="unsaved-dot" />}{title}{runStatus && <small className="wf-tab-status"> · {statusLabel(runStatus)}</small>}
                 </button>
                 <button type="button" className="icon-button tab-close" aria-label={'关闭：' + title} onClick={() => void close({ ...tab, title })}><X size={14} /></button>
               </div>
@@ -205,24 +242,33 @@ export function Workbench({ project, module, settings }: { project: Project; mod
           {display && !inspector && <button type="button" className="icon-button panel-toggle" aria-label="展开文档属性" title="展开文档属性" onClick={() => prefs.set({ inspectorOpen: true })}><PanelRightOpen size={17} /></button>}
         </div>
         {error && <div className="workspace-error" role="alert">{error}<button className="icon-button" aria-label="关闭错误提示" onClick={() => setError('')}><X size={16} /></button></div>}
-        {!inAgent && failures.length > 0 && <div className="workspace-error" role="alert"><span>{explain(failures[0])}</span><button type="button" onClick={() => void invalidate()}>重新读取</button></div>}
+        <WorkflowNotifications data={workflow} open={openWorkflow} />
+        {!inAgent && !inWorkflow && failures.length > 0 && <div className="workspace-error" role="alert"><span>{explain(failures[0])}</span><button type="button" onClick={() => void invalidate()}>重新读取</button></div>}
         {inAgent && (agentSession.data ? <AgentChat key={agentId} session={agentSession.data} onSession={entry => {
           client.setQueryData(sessionKey(project.id, entry.id), entry)
           void client.invalidateQueries({ queryKey: sessionsKey(project.id) })
-        }} openSession={openSession} openDocument={open} draftCache={agentDrafts} />
+        }} openSession={openSession} openDocument={open} draftCache={agentDrafts} openWorkflow={entry => openWorkflow({ workflow: 'run', id: entry, title: '工作流运行' })} />
           : <div className="workspace-empty"><agentModule.icon size={30} strokeWidth={1.3} /><h1>{agentId ? 'Agent 会话' : 'Agent 工作区'}</h1>
             {agentSession.isError ? <p role="alert">{explain(agentSession.error)} <button type="button" onClick={() => void agentSession.refetch()}>重新读取会话</button></p>
               : <p>{agentId ? '正在读取会话…' : '从左侧新建或选择会话。'}</p>}</div>)}
+        {inWorkflow && !workflowTab && <div className="workspace-empty"><workflowModule.icon size={30} strokeWidth={1.3} /><h1>工作流</h1><p>从左侧新建或选择工作流，也可查看运行快照与创作产物。</p></div>}
+        {tabs.map(tab => {
+          if (!('workflow' in tab)) return null
+          const key = tabKey(tab), visible = inWorkflow && activeKey === key
+          return <div className="wf-tab-pane" key={key} hidden={!visible}><WorkflowPane tab={tab} project={project} data={workflow} resources={resources} dark={dark} visible={visible}
+            draftState={draftState} open={openWorkflow} openResource={({ collection, id }) => open(collection, id)} openSession={openWorkflowSession}
+            localDirty={ref => !!drafts.get(ref)} /></div>
+        })}
         {display && <header className="document-heading"><span>{kindLabel[display.kind]}</span><h1>{display.title}</h1></header>}
         {display && !definition.split && details}
-        <div hidden={inAgent} className={'document-area' + (definition.split && active ? ' with-details' : '')}>
+        <div hidden={inAgent || inWorkflow} className={'document-area' + (definition.split && active ? ' with-details' : '')}>
           <div className="editor-stack" hidden={!!display && !editBody(display)}>
             {!display && <div className="workspace-empty">
               <definition.icon size={30} strokeWidth={1.3} /><h1>{selected ? '无法读取此文档' : definition.label}</h1>
               <p>{selected ? '文档可能已从磁盘删除，或资源仍在读取。' : '在左侧选择或新建资源以开始。'}</p>
             </div>}
             {tabs.map((tab) => {
-              if ('sessionId' in tab) return null
+              if (!('collection' in tab)) return null
               const key = documentKey(tab)
               const draft = allDrafts[key]
               const resource = resources[tab.collection].find((item) => item.id === tab.id) ?? draft?.base

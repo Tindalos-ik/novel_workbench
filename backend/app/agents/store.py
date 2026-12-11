@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     created TEXT NOT NULL, updated TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS by_project ON sessions(project_id, archived, updated);
+CREATE TABLE IF NOT EXISTS workflow_sessions (
+    sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    workflow_id TEXT NOT NULL, execution_id TEXT NOT NULL, shared_key TEXT, data TEXT NOT NULL,
+    UNIQUE (workflow_id, execution_id, shared_key)
+);
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY, sid TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     status TEXT NOT NULL, created TEXT NOT NULL, started TEXT, finished TEXT, error TEXT
@@ -40,6 +45,7 @@ CREATE TABLE IF NOT EXISTS events (
     task TEXT, time TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS by_session_event ON events(sid, seq);
+CREATE INDEX IF NOT EXISTS by_task_event ON events(sid, task, seq);
 CREATE TABLE IF NOT EXISTS approvals (
     sid TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     request_id TEXT NOT NULL, task TEXT NOT NULL, seq INTEGER NOT NULL,
@@ -57,13 +63,20 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 CREATE TABLE IF NOT EXISTS executables (provider TEXT PRIMARY KEY, path TEXT NOT NULL);
 '''
+_SESSIONS = """SELECT sessions.*, (SELECT data FROM workflow_sessions WHERE sid=sessions.id) AS workflow
+               FROM sessions"""
 
 
 def session(row) -> dict:
-    return dict(id=row['id'], projectId=row['project_id'], provider=row['provider'], title=row['title'],
-                group=row['group_name'], archived=bool(row['archived']), cwd=row['cwd'], status=row['status'],
-                connected=bool(row['connected']), hasNativeSession=row['native_id'] is not None,
-                activeTaskId=row['active_task'], createdAt=row['created'], updatedAt=row['updated'])
+    origin = json.loads(row['workflow'])['origin'] if row['workflow'] is not None else None
+    result = dict(id=row['id'], projectId=row['project_id'], provider=row['provider'], title=row['title'],
+                  group=row['group_name'], archived=bool(row['archived']), cwd=row['cwd'], status=row['status'],
+                  connected=bool(row['connected']), hasNativeSession=row['native_id'] is not None,
+                  activeTaskId=row['active_task'], createdAt=row['created'], updatedAt=row['updated'],
+                  source='workflow' if origin is not None else 'chat')
+    if origin is not None:
+        result['workflow'] = origin
+    return result
 
 
 def task(row) -> dict:
@@ -138,21 +151,48 @@ class Store:
             self.db.execute('DELETE FROM approvals WHERE sid=? AND request_id=?', (sid, data['requestId']))
 
     def by_id(self, sid):
-        return self.db.execute('SELECT * FROM sessions WHERE id = ?', (sid,)).fetchone()
+        return self.db.execute(_SESSIONS + ' WHERE id = ?', (sid,)).fetchone()
 
     def get(self, pid, sid):
-        row = self.db.execute('SELECT * FROM sessions WHERE project_id = ? AND id = ?', (pid, sid)).fetchone()
+        row = self.db.execute(_SESSIONS + ' WHERE project_id = ? AND id = ?', (pid, sid)).fetchone()
         if row is None:
             raise WorkbenchError(404, '未找到该 Agent 会话。')
         return row
 
     def create(self, pid, provider, cwd, title, group, config, *, native=None, state_key=None):
-        sid, stamp = uuid4().hex, now()
-        with self.db as db:
-            db.execute('''INSERT INTO sessions(id,project_id,provider,cwd,title,group_name,native_id,state_key,
-                          config,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
-                       (sid, pid, provider, str(cwd), title, group, native, state_key or sid, dump(config), stamp, stamp))
+        with self.db:
+            sid = self._create(pid, provider, cwd, title, group, config, native, state_key)
         return self.by_id(sid)
+
+    def _create(self, pid, provider, cwd, title, group, config, native=None, state_key=None):
+        sid, stamp = uuid4().hex, now()
+        self.db.execute('''INSERT INTO sessions(id,project_id,provider,cwd,title,group_name,native_id,state_key,
+                        config,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+                        (sid, pid, provider, str(cwd), title, group, native, state_key or sid, dump(config), stamp, stamp))
+        return sid
+
+    def create_workflow(self, pid, provider, cwd, title, values, origin, shared_key, effective):
+        with self.db as db:
+            sid = self._create(pid, provider, cwd, title, '工作流', values)
+            db.execute('INSERT INTO workflow_sessions(sid,workflow_id,execution_id,shared_key,data) VALUES (?,?,?,?,?)',
+                       (sid, origin['workflow_id'], origin['execution_id'], shared_key,
+                        dump(dict(origin=origin, effective=effective))))
+        return self.by_id(sid)
+
+    def shared_workflow(self, pid, workflow_id, execution_id, key):
+        return self.db.execute(_SESSIONS + ''' WHERE project_id=? AND id=(
+            SELECT sid FROM workflow_sessions WHERE workflow_id=? AND execution_id=? AND shared_key=?
+        )''', (pid, workflow_id, execution_id, key)).fetchone()
+
+    def has_tasks(self, sid):
+        return self.db.execute('SELECT 1 FROM tasks WHERE sid=? LIMIT 1', (sid,)).fetchone() is not None
+
+    def is_latest_completed_task(self, sid, tid):
+        if not tid:
+            return False
+        latest = self.db.execute("SELECT task FROM events WHERE sid=? AND kind='task.started' ORDER BY seq DESC LIMIT 1",
+                                 (sid,)).fetchone()
+        return latest is not None and latest['task'] == tid and self.get_task(sid, tid)['status'] == 'completed'
 
     def fork(self, row, native):
         if self.db.execute('SELECT 1 FROM sessions WHERE project_id=? AND provider=? AND native_id=?',
@@ -171,7 +211,7 @@ class Store:
                 SELECT 1 FROM events WHERE sid = sessions.id AND kind IN ('message.user','text.delta','message.end')
                 AND instr(lower(json_extract(data, '$.text')),lower(?))))''')
             values.extend((q, q, q))
-        sql = 'SELECT * FROM sessions WHERE ' + ' AND '.join(clauses) + ' ORDER BY updated DESC, id LIMIT ? OFFSET ?'
+        sql = _SESSIONS + ' WHERE ' + ' AND '.join(clauses) + ' ORDER BY updated DESC, id LIMIT ? OFFSET ?'
         return self.db.execute(sql, (*values, limit, offset)).fetchall()
 
     def groups(self, pid, archived):
@@ -270,6 +310,10 @@ class Store:
 
     def events(self, sid, after, limit):
         return self._page('SELECT * FROM events WHERE sid=? AND seq>? ORDER BY seq LIMIT ?', (sid, after), limit)[0]
+
+    def task_events(self, sid, tid, after, limit):
+        return self._page('SELECT * FROM events WHERE sid=? AND task=? AND seq>? ORDER BY seq LIMIT ?',
+                          (sid, tid, after), limit)[0]
 
     def history(self, sid, after, before, latest, limit):
         db = self.db

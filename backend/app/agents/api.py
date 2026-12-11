@@ -21,6 +21,7 @@ Cursor = Annotated[int, Query(ge=0, le=9223372036854775807)]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 Group = Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)]
 Scope = Literal['global', 'project']
+ProviderId = Literal['omp', 'codex', 'agy']
 
 
 class Executable(Input):
@@ -32,14 +33,16 @@ class Config(Input):
 
 
 class Preferences(Input):
-    defaultProvider: Literal['omp', 'codex', 'agy'] | None
+    defaultProvider: ProviderId | None
 
 
 class CreateSession(Input):
-    provider: Literal['omp', 'codex', 'agy']
+    provider: ProviderId | None = None
     title: Title = '新会话'
     group: Group = ''
     config: dict[str, JsonValue] = Field(default_factory=dict, max_length=64)
+
+    _reject_null = reject_null('provider')
 
 
 class PatchSession(Input):
@@ -192,20 +195,13 @@ def agent_router(runtime, projects):
             return pid
         return None
 
-    def preferences_view(pid):
-        chosen = db.setting(pid or '', '@workbench').get('defaultProvider')
-        fallback = db.setting('', '@workbench').get('defaultProvider') if pid and chosen is None else None
-        return {'defaultProvider': chosen, 'effectiveDefaultProvider': chosen or fallback}
-
     @regular.get('/preferences')
     async def preferences(scope: Scope, pid: OptionalProject = None):
-        return preferences_view(setting_scope(scope, pid))
+        return runtime.settings.preferences(setting_scope(scope, pid))
 
     @regular.put('/preferences')
     async def save_preferences(scope: Scope, config: Preferences, pid: OptionalProject = None):
-        pid = setting_scope(scope, pid)
-        db.save_settings(pid or '', '@workbench', config.model_dump())
-        return preferences_view(pid)
+        return runtime.settings.save_preferences(setting_scope(scope, pid), config.defaultProvider)
 
     @regular.get('/settings/{provider}')
     async def settings(provider: str, scope: Scope, pid: OptionalProject = None):
@@ -232,9 +228,10 @@ def agent_router(runtime, projects):
     @regular.post('/sessions', status_code=201)
     async def create(pid: Project, body: CreateSession):
         cwd = root(pid)
-        registry.require(body.provider, cwd, new_session=True)
-        runtime.settings.replace(body.provider, 'session', body.config, pid, persist=False)
-        row = db.create(pid, body.provider, cwd, redact(body.title, 160), redact(body.group, 120), body.config)
+        provider = body.provider or runtime.settings.preferences(pid)['effectiveDefaultProvider']
+        registry.require(provider, cwd, new_session=True)
+        runtime.settings.replace(provider, 'session', body.config, pid, persist=False)
+        row = db.create(pid, provider, cwd, redact(body.title, 160), redact(body.group, 120), body.config)
         return session(row)
 
     @regular.get('/sessions/{sid}')
@@ -255,6 +252,8 @@ def agent_router(runtime, projects):
     @regular.delete('/sessions/{sid}', status_code=204)
     async def delete(pid: Project, sid: Identifier):
         _, row = scoped(pid, sid)
+        if row['workflow'] is not None:
+            raise WorkbenchError(409, '工作流会话保留为执行历史，可以归档但不能删除。')
         runtime.ensure_idle(sid)
         await runtime.close(row)
         db.delete(sid)

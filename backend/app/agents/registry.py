@@ -181,13 +181,16 @@ class Registry:
     def require(self, provider, root=None, *, new_session=False):
         adapter, path = self.adapter(provider), self.resolve(provider)
         if adapter is None or path is None:
-            raise WorkbenchError(503, 'Agent 适配器或本机程序不可用。')
+            detail = 'Agent 适配器或本机程序不可用。'
+            if new_session:
+                detail = f'Agent Provider（{provider}）不可用，请选择其他可用的 Agent Provider，或检查本机安装。'
+            raise WorkbenchError(503, detail)
         if root and path.is_relative_to(root):
             raise WorkbenchError(422, '不可从当前小说目录执行 Agent 程序。')
         if new_session:
             _, _, _, failed = self._checks(provider, path)
             if failed:
-                raise WorkbenchError(503, 'Agent 最近的版本探测或连接检查失败；请重新检查后再新建。')
+                raise WorkbenchError(503, 'Agent 最近的版本探测或连接检查失败；请重新检查或选择其他可用的 Agent Provider。')
         return adapter, path
 
     def record_connection(self, provider, status, path=None, detail=None):

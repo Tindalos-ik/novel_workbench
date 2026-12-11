@@ -54,4 +54,5 @@ npm --prefix frontend run dev
 - [资料库数据模型](docs/library-contract.md)：世界观、人物、时间线、伏笔、语料库的字段定义与引用规则。
 - [Agent API 与驱动规范](docs/agent-api.md)：Agent 路由、事件流游标、分层配置与 Provider 驱动接口。
 - Provider 适配器实现：[OMP](docs/agent-omp.md) · [Codex](docs/agent-codex.md) · [Antigravity](docs/agent-agy.md)。
+- 小说工作流（V3.0 规划规格，接口与实现细节待最终代码核对）：[作者使用指南](docs/workflow-guide.md) · [开发、API 与存储说明](docs/workflow-dev.md)。
 - [开发与测试指南](docs/development.md) · [浏览器端到端测试](e2e/README.md)。

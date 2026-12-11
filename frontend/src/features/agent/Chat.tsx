@@ -43,10 +43,12 @@ function RawResult({ label, value }: { label: string; value: unknown }) {
   return value === undefined || value === null ? null : <><h4>{label}</h4><pre>{typeof value === 'string' ? value : JSON.stringify(value, null, 2)}</pre></>
 }
 
-export function AgentChat({ session, onSession, openSession, openDocument, draftCache }: {
+export function AgentChat({ session, onSession, openSession, openDocument, draftCache, inspect, openWorkflow }: {
   session: Session; onSession: (next: Session) => void; openSession: (next: Session) => void; openDocument: (collection: Collection, id: string) => void; draftCache: Map<string, Draft>
+  inspect?: boolean; openWorkflow?: (id: string) => void
 }) {
   const { id: sid, projectId: project } = session
+  const workflowOwned = inspect || session.source === 'workflow'
   const [draft, setDraft] = useState(() => draftCache.get(sid) ?? emptyDraft)
   const [error, setError] = useState('')
   const [feedback, setFeedback] = useState('')
@@ -70,7 +72,7 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
     ?? (modelId === undefined ? models?.find(model => model.isDefault) : undefined)
   const images = provider?.capabilities.images === true && currentModel?.modalities?.includes('image') === true
   const capability = (id: 'fork' | 'compact' | 'queue' | 'steer') => provider?.capabilities[id] === true && native?.actions?.[id] === true
-  const forkBefore = capability('fork') && native?.actions?.forkBefore === true && session.hasNativeSession && !inProgress && !session.archived
+  const forkBefore = !workflowOwned && capability('fork') && native?.actions?.forkBefore === true && session.hasNativeSession && !inProgress && !session.archived
   const list = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)
   const scrollAnchor = useRef<{ key?: string; top: number; height: number } | null>(null)
@@ -193,7 +195,7 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
       return <details className="agent-trace"><summary>本轮{taskLabels[row.task.status]}{duration === null ? '' : ` · ${duration.toFixed(1)} 秒`}</summary>
         {row.task.error && <p className="error-text">{row.task.error}</p>}
         <TokenCounts title="本轮 Token" values={data?.turn} />
-        {row.task.status === 'failed' && !inProgress && !session.archived && input?.type === 'user' && <button type="button" onClick={() => {
+        {!workflowOwned && row.task.status === 'failed' && !inProgress && !session.archived && input?.type === 'user' && <button type="button" onClick={() => {
           saveDraft({ ...emptyDraft, text: input.text }); setFeedback('已填入上次输入，可直接编辑后发送。')
         }}>手动重试</button>}
       </details>
@@ -206,8 +208,9 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
         {session.archived && <span>已归档</span>}<span title={session.cwd}>{session.cwd}</span></div>
         <small className="muted">创建于 {new Date(session.createdAt).toLocaleString()} · 最近活动 {new Date(session.updatedAt).toLocaleString()}</small></div>
       <div className="agent-toolbar">
-        <button type="button" className="compact-button" aria-label="模型与思考" onClick={() => setDialog('config')} disabled={!provider?.adapterAvailable}><Settings2 size={15} /> {configured ?? '模型与思考'}{native?.thinkingLevel ? ` · ${native.thinkingLevel}` : ''}</button>
-        <button type="button" className="compact-button" onClick={() => setDialog('instructions')}><FileText size={15} /> 项目指令</button>
+        {!workflowOwned && <><button type="button" className="compact-button" aria-label="模型与思考" onClick={() => setDialog('config')} disabled={!provider?.adapterAvailable}><Settings2 size={15} /> {configured ?? '模型与思考'}{native?.thinkingLevel ? ` · ${native.thinkingLevel}` : ''}</button>
+        <button type="button" className="compact-button" onClick={() => setDialog('instructions')}><FileText size={15} /> 项目指令</button></>}
+        {openWorkflow && session.workflow && <button type="button" className="compact-button" onClick={() => openWorkflow(session.workflow!.execution_id)}><GitBranch size={15} /> 打开来源运行</button>}
         <button type="button" className="compact-button" disabled={download.isPending} onClick={() => download.mutate()}><Download size={15} /> 导出 Markdown</button>
       </div>
       <AgentUsage context={view.context ?? native?.context} usage={view.usage ?? native?.usage} />
@@ -231,7 +234,7 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
     <div className="agent-bottom">
       {approvals.map(approval => <ApprovalForm key={approval.requestId} approval={approval} project={project} sid={sid} open={openRef} />)}
       {view.queue && view.queue.length > 0 && <details className="agent-detail"><summary>待发队列（{view.queue.length}）</summary><ol>{view.queue.map((item, i) => <li key={item.id ?? i}>{item.text}</li>)}</ol></details>}
-      <div className="agent-toolbar agent-run-controls">
+      {!workflowOwned && <><div className="agent-toolbar agent-run-controls">
         {provider?.capabilities.interrupt && <button type="button" className="compact-button" disabled={!inProgress || control.isPending} onClick={() => control.mutate('stop')}><Square size={14} /> 停止任务</button>}
         <button type="button" className="compact-button" disabled={(!session.connected && !inProgress) || control.isPending} onClick={() => {
           void ask({ title: '关闭原生进程？', description: '停止当前进程，保留会话与聊天记录。', action: '关闭进程', danger: true }).then(ok => { if (ok) control.mutate('close') })
@@ -252,7 +255,8 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
           <button type="submit" className="primary-button agent-send" disabled={!hasInput || !provider?.available || busy || inProgress || !filesAllowed}><Send size={14} /> 发送</button>
         </Composer>
         {provider && !provider.available && <p className="muted">当前 Agent 不可用，请在设置中检查。</p>}
-      </form>}
+      </form>}</>}
+      {workflowOwned && <p className="muted">工作流会话：请在运行标签控制工作流；原生权限仍在此审批。</p>}
     </div>
     {dialog === 'config' && provider && <Modal title="会话模型与其他设置" close={() => setDialog(null)} description="配置当前会话的模型与思考参数。">
       <ConfigEditor project={project} provider={provider} scope="session" target={sid} liveFields={native?.fields} />

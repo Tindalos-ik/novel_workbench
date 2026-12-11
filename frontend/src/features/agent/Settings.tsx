@@ -17,9 +17,9 @@ const capabilityLabels: Record<string, string> = {
 const checkLabels: Record<string, string> = { ready: '正常', unavailable: '不可用', failed: '失败', missing: '未找到', unchecked: '未检查', found: '已找到' }
 const mainField = /^(model(?:_id)?|(?:thinking|reasoning)[_-]?(?:level|effort)|effort|(?:sandbox|approval|permission)(?:[_-]?(?:policy|mode))?|mode)$/i
 export const isModelField = (field: Field) => /^(model|model[_-]?id)$/i.test(field.id)
-const isEffortField = (field: Field) => /^(?:effort|thought_level|thinking|(?:thinking|reasoning)[_-]?(?:level|effort))$/i.test(field.id)
+export const isEffortField = (field: Field) => /^(?:effort|thought_level|thinking|(?:thinking|reasoning)[_-]?(?:level|effort))$/i.test(field.id)
 
-function ConfigField({ field, value, models, model, change }: { field: Field; value?: Value; models?: Model[]; model?: string; change: (value: Value | undefined) => void }) {
+export function ConfigField({ field, value, models, model, change }: { field: Field; value?: Value; models?: Model[]; model?: string; change: (value: Value | undefined) => void }) {
   const listId = useId()
   const options = isModelField(field) && models?.length ? models.map(m => ({ value: m.id, label: `${m.label}${m.isDefault ? '（默认）' : ''}` }))
     : isEffortField(field) && models?.find(m => m.id === model)?.efforts?.map(effort => ({ value: effort, label: effort })) || field.options
@@ -139,6 +139,8 @@ function DefaultProvider({ project, providers }: { project?: string; providers: 
   const [draft, setDraft] = useState<string>()
   const save = useMutation({ mutationFn: (id: string | null) => agent.savePreferences(project, id), onSuccess: result => {
     void client.invalidateQueries({ queryKey: ['agent', 'preferences'] })
+    void client.invalidateQueries({ predicate: ({ queryKey: [feature, pid, row] }) =>
+      feature === 'workflows' && (!project || pid === project) && (row === 'registry' || row === 'templates') })
     client.setQueryData(key, result)
     setDraft(undefined)
   } })
@@ -146,7 +148,7 @@ function DefaultProvider({ project, providers }: { project?: string; providers: 
   return <form className="agent-settings-stack" onSubmit={event => { event.preventDefault(); if (draft !== undefined) save.mutate(draft || null) }}>
     {preferences.data ? <>
       <label className="agent-setting-field">默认 Agent<select aria-label="默认 Agent" value={draft ?? preferences.data.defaultProvider ?? ''} onChange={event => setDraft(event.target.value)}>
-        <option value="">{project ? '继承全局默认' : '不预选'}</option>
+        <option value="">{project ? '继承全局默认' : '使用内置默认'}</option>
         {providers.map(provider => <option key={provider.id} value={provider.id}>{providerName(provider.id)}{provider.available ? '' : '（当前不可用）'}</option>)}
       </select></label>
       <p className="muted">当前有效：{effective ? providerName(effective) : '未设置'}{effective && !providers.some(p => p.id === effective && p.available) && '（不可用）'}</p>

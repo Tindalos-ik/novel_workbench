@@ -51,6 +51,7 @@ export function AgentSidebar({ project, active, open, removed, settings }: {
 }) {
   const [term, setTerm] = useState('')
   const [group, setGroup] = useState('')
+  const [showWorkflow, setShowWorkflow] = useState(false)
   const [archived, setArchived] = useState(false)
   const [edit, setEdit] = useState<Session | 'new' | null>(null)
   const q = useDeferredValue(term.trim())
@@ -62,10 +63,10 @@ export function AgentSidebar({ project, active, open, removed, settings }: {
     getNextPageParam: (last, _pages, offset) => last.length === pageSize ? offset + pageSize : undefined,
     refetchInterval: query => query.state.data?.pages.some(page => page.some(sess => isActive(sess.status))) ? 3500 : false,
   })
-  const rows = new Map((list.data?.pages.flat() ?? []).map(entry => [entry.id, entry]))
+  const rows = new Map((list.data?.pages.flat() ?? []).filter(entry => showWorkflow || entry.source !== 'workflow' || entry.id === active).map(entry => [entry.id, entry]))
   const groups = new Map<string, Session[]>()
   for (const row of rows.values()) {
-    const label = row.group || ''
+    const label = row.source === 'workflow' ? '工作流会话' : row.group || ''
     const set = groups.get(label)
     if (set) set.push(row)
     else groups.set(label, [row])
@@ -90,6 +91,7 @@ export function AgentSidebar({ project, active, open, removed, settings }: {
     <label className="sidebar-search"><Search size={14} /><input type="search" aria-label="搜索会话" placeholder="搜索会话或消息" value={term} onChange={event => setTerm(event.target.value)} /></label>
     <div className="agent-sidebar-filter"><input type="search" aria-label="按分组筛选" placeholder="按分组筛选" value={group} onChange={event => setGroup(event.target.value)} />
       <label><input type="checkbox" checked={archived} onChange={event => setArchived(event.target.checked)} /> 已归档</label></div>
+    <label className="agent-sidebar-filter"><input type="checkbox" checked={showWorkflow} onChange={event => setShowWorkflow(event.target.checked)} /> 显示工作流会话</label>
     {list.isPending && <p className="sidebar-empty" role="status">正在读取会话…</p>}
     {list.isError && <p className="error-text" role="alert">{explain(list.error)} <button type="button" onClick={() => void list.refetch()}>重试</button></p>}
     {mutation.isError && <p className="error-text" role="alert">{explain(mutation.error)}</p>}
@@ -101,12 +103,12 @@ export function AgentSidebar({ project, active, open, removed, settings }: {
           <strong title={entry.title}>{entry.title}</strong><small><SessionStatus session={entry} /> · {providerName(entry.provider)}</small>
           <time dateTime={entry.updatedAt} title="最近活动">{new Date(entry.updatedAt).toLocaleString()}</time>
         </button>
-        <Dropdown.Root><Dropdown.Trigger asChild><button type="button" className="icon-button" aria-label={`会话操作：${entry.title}`}><Ellipsis size={17} /></button></Dropdown.Trigger>
+        {entry.source !== 'workflow' && <Dropdown.Root><Dropdown.Trigger asChild><button type="button" className="icon-button" aria-label={`会话操作：${entry.title}`}><Ellipsis size={17} /></button></Dropdown.Trigger>
           <Dropdown.Portal><Dropdown.Content className="menu-content" align="start" sideOffset={4}>
             <Dropdown.Item className="menu-item" onSelect={() => setEdit(entry)}>重命名与分组</Dropdown.Item>
             <Dropdown.Item className="menu-item" disabled={isActive(entry.status) || mutation.isPending} onSelect={() => mutation.mutate({ entry })}>{entry.archived ? '取消归档' : '归档会话'}</Dropdown.Item>
             <Dropdown.Item className="menu-item error-text" disabled={isActive(entry.status) || mutation.isPending} onSelect={() => void remove(entry)}>删除会话</Dropdown.Item>
-          </Dropdown.Content></Dropdown.Portal></Dropdown.Root>
+          </Dropdown.Content></Dropdown.Portal></Dropdown.Root>}
       </div>)}
     </section>)}
     {list.hasNextPage && <button type="button" disabled={list.isFetchingNextPage} onClick={() => void list.fetchNextPage()}>加载更多会话</button>}

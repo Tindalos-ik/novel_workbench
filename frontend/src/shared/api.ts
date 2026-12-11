@@ -11,8 +11,8 @@ export class ApiError extends Error {
 
 export const explain = (error: unknown) => error instanceof Error ? error.message : '操作失败，请重试。'
 
-export async function request<T>(path: string, { project, data, method = 'GET', signal, agent, text }: {
-  project?: string; data?: object; method?: string; signal?: AbortSignal; agent?: boolean; text?: boolean
+export async function request<T>(path: string, { project, data, method = 'GET', signal, agent, text, base = prefix }: {
+  project?: string; data?: object; method?: string; signal?: AbortSignal; agent?: boolean; text?: boolean; base?: string
 } = {}): Promise<T> {
   const headers = new Headers({ Accept: text ? 'text/markdown' : 'application/json' })
   if (project) headers.set('X-Project-Id', project)
@@ -20,7 +20,7 @@ export async function request<T>(path: string, { project, data, method = 'GET', 
   if (data) headers.set('Content-Type', 'application/json')
   let response: Response
   try {
-    response = await fetch(prefix + path, { method, signal, headers, body: data ? JSON.stringify(data) : undefined })
+    response = await fetch(base + path, { method, signal, headers, body: data ? JSON.stringify(data) : undefined })
   } catch (error) {
     if (signal?.aborted) throw error
     throw new ApiError(0, '无法连接本地服务，请确认后端正在运行。')

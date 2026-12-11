@@ -3,13 +3,14 @@ import { documentKey } from '../../shared/resource'
 import type { DocumentRef } from '../../shared/resource'
 import { moduleFor } from './modules'
 import type { ModuleId } from './modules'
+import type { WorkflowTab } from '../../features/workflows/Workspace'
 
 export type DocumentTab = DocumentRef & { title: string }
 export type AgentTab = { sessionId: string; title: string }
-export type Tab = DocumentTab | AgentTab
+export type Tab = DocumentTab | AgentTab | WorkflowTab
 
-export const tabKey = (tab: Tab) => 'sessionId' in tab ? `agent:${tab.sessionId}` : documentKey(tab)
-const tabModule = (tab: Tab) => 'sessionId' in tab ? 'agent' : moduleFor(tab.collection)
+export const tabKey = (tab: Tab) => 'sessionId' in tab ? `agent:${tab.sessionId}` : 'workflow' in tab ? `${tab.workflow}:${tab.id}` : documentKey(tab)
+const tabModule = (tab: Tab) => 'sessionId' in tab ? 'agent' : 'workflow' in tab ? 'workflows' : moduleFor(tab.collection)
 
 interface Tabs {
   tabs: Tab[]

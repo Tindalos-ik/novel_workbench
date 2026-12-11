@@ -16,6 +16,9 @@ SECRET_KEY = re.compile(r'auth|password|secret|api[_-]?key|credential|cookie|acc
                         r'stderr|system.?prompt|private|config(?:uration)?(?:file|path)|environment|executable|^env$', re.I)
 KEY = re.compile(r'[a-zA-Z][a-zA-Z0-9_-]{0,63}\Z')
 
+_PREFERENCES = '@workbench'
+_DEFAULT_PROVIDER = 'agy'
+
 
 def capabilities(adapter):
     c = getattr(adapter, 'capabilities', {})
@@ -127,6 +130,15 @@ class Settings:
     def __init__(self, store, registry):
         self.store = store
         self.registry = registry
+
+    def preferences(self, pid=None):
+        chosen = self.store.setting(pid or '', _PREFERENCES).get('defaultProvider')
+        inherited = self.store.setting('', _PREFERENCES).get('defaultProvider') if pid and chosen is None else None
+        return dict(defaultProvider=chosen, effectiveDefaultProvider=chosen or inherited or _DEFAULT_PROVIDER)
+
+    def save_preferences(self, pid, provider):
+        self.store.save_settings(pid or '', _PREFERENCES, {'defaultProvider': provider})
+        return self.preferences(pid)
 
     def view(self, provider, scope, pid=None, row=None, dynamic=()):
         adapter = self.registry.adapter(provider)

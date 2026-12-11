@@ -134,12 +134,17 @@ class Repository:
     def find(self, collection: C, key: str) -> Stored | None:
         return self.entries(collection, key).get(key)
 
+    def document_revision(self, collection: C, document: Document) -> str:
+        path = self.location(collection, document)
+        return self._stored(path, document, dump(document, path)).revision
+
     def save(self, collection: C, document: Document, previous: Stored | None = None) -> Stored:
         path = self.location(collection, document)
         for part in reversed(path.parent.relative_to(self.root).parents):
             checked(self.root / part, directory=True)
         if previous is None and collection == C.VOLUMES:
-            path.parent.mkdir(exist_ok=False)
+            # A durable creation intent may retry after the directory was made but before volume.json.
+            path.parent.mkdir(exist_ok=True)
         checked(path.parent, directory=True)
         raw = dump(document, path)
         if previous is None:

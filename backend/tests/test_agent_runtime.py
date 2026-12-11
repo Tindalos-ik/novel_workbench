@@ -424,17 +424,28 @@ def test_damaged_agent_sqlite_does_not_block_v1(tmp_path):
 def test_default_provider_preferences_inheritance_and_persistence(workbench):
     w = workbench
     path = '/preferences?scope='
-    assert w.call('GET', path + 'global') == {'defaultProvider': None, 'effectiveDefaultProvider': None}
-    sid = w.new()
-    w.call('PUT', path + 'global', {'defaultProvider': 'agy'})
-    assert w.call('GET', path + 'project') == {'defaultProvider': None, 'effectiveDefaultProvider': 'agy'}
+    unset = {'defaultProvider': None, 'effectiveDefaultProvider': 'agy'}
+    assert w.call('GET', path + 'global') == w.call('GET', path + 'project') == unset
+    old_path = w.new(title='既有 OMP 会话', config={'effort': 'high'})
+    old_session = w.call('GET', old_path)
+    old_config = w.call('GET', old_path + '/settings')
+    unavailable = w.call('POST', '/sessions', {}, status=503)
+    assert 'agy' in unavailable['detail'] and '请选择' in unavailable['detail']
+    assert w.call('GET', '/sessions') == [old_session] and not w.agent.opens
+    w.call('POST', '/sessions', {'provider': None}, status=422)
+    w.call('PUT', path + 'global', {'defaultProvider': 'omp'})
+    assert w.call('GET', path + 'project') == {'defaultProvider': None, 'effectiveDefaultProvider': 'omp'}
+    assert w.call('POST', '/sessions', {}, project=w.other, status=201)['provider'] == 'omp'
     w.call('PUT', path + 'project', {'defaultProvider': 'codex'})
-    assert w.call('GET', path + 'project', project=w.other)['effectiveDefaultProvider'] == 'agy'
-    assert w.call('GET', sid)['provider'] == 'omp'
-    assert w.call('PUT', path + 'project', {'defaultProvider': None})['effectiveDefaultProvider'] == 'agy'
-    assert w.call('PUT', path + 'global', {'defaultProvider': None})['effectiveDefaultProvider'] is None
+    assert w.call('GET', path + 'project', project=w.other)['effectiveDefaultProvider'] == 'omp'
+    assert 'codex' in w.call('POST', '/sessions', {}, status=503)['detail']
+    assert w.call('POST', '/sessions', {'provider': 'omp'}, status=201)['provider'] == 'omp'
+    assert w.call('PUT', path + 'project', {'defaultProvider': None})['effectiveDefaultProvider'] == 'omp'
+    assert w.call('PUT', path + 'global', {'defaultProvider': None}) == unset
     w.call('PUT', path + 'project', {'defaultProvider': 'agd'}, status=422)
     w.call('PUT', path + 'project', {'defaultProvider': 'codex'})
+    assert w.call('GET', old_path) == old_session
+    assert w.call('GET', old_path + '/settings') == old_config
     with TestClient(create_app(w.tmp / 'state'), base_url='http://127.0.0.1') as restarted:
         assert restarted.get('/api/v1/agents' + path + 'project',
                              headers={'X-Workbench-Agent': '1', 'X-Project-Id': w.book}).json() == {

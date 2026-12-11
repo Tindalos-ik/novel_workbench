@@ -27,7 +27,8 @@ export function App() {
     if (recentProject) setOpened((previous) => previous[recentProject.id] === recentProject
       ? previous : { ...previous, [recentProject.id]: recentProject })
   }, [recentProject])
-  const module = route?.params.module === 'agent' ? 'agent' : modules.find((entry) => entry.id === route?.params.module)?.id ?? 'chapters'
+  const pathModule = route?.params.module
+  const module = pathModule === 'agent' || pathModule === 'workflows' ? pathModule : modules.find((entry) => entry.id === pathModule)?.id ?? 'chapters'
   const [dialog, setDialog] = useState<ProjectMode | 'settings' | 'agent-settings' | null>(null)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')

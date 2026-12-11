@@ -295,6 +295,14 @@ class Runtime:
                 await driver.close()
 
     def start(self, row, root, message):
+        if row['workflow'] is not None:
+            raise WorkbenchError(409, '工作流会话只能由关联工作流发送消息。')
+        return self._start(row, root, message, None)
+
+    def start_workflow(self, row, root, message, origin):
+        return self._start(row, root, message, origin)
+
+    def _start(self, row, root, message, origin):
         sid = row['id']
         self.ensure_idle(sid)
         adapter, _ = self.registry.require(row['provider'], root)
@@ -302,17 +310,19 @@ class Runtime:
                             capabilities(adapter)['images'])
         slot = self.slot_for(row, root)
         text, attachments, record = projected
+        if origin is not None:
+            record['workflow'] = origin
         slot.failure = slot.cancel = None
         slot.text_bytes = slot.snapshot_bytes = 0
         slot.finalizing = False
         slot.snapshots.clear()
         created = self.store.start(sid, record, slot.driver is not None)
         slot.tid = created['id']
-        slot.runner = asyncio.create_task(self._run(row, slot, text, attachments))
+        slot.runner = asyncio.create_task(self._run(row, slot, text, attachments, origin is not None))
         self.notify()
         return task(created)
 
-    async def _run(self, row, slot, text, attachments):
+    async def _run(self, row, slot, text, attachments, workflow):
         sid, tid = row['id'], slot.tid
         status, error = 'failed', None
         try:
@@ -324,6 +334,22 @@ class Runtime:
             self.update(sid, 'waiting_approval' if slot.approvals else 'running', slot)
             async with asyncio.timeout(self.turn_timeout):
                 await driver.send(text, attachments)
+            if workflow and not slot.failure and not slot.cancel:
+                # Read the actual native settings, not the requested defaults. Missing telemetry isn't turn failure.
+                with suppress(WorkbenchError, TimeoutError):
+                    async with asyncio.timeout(2):
+                        state = public_state(await self._driver_action(driver, 'state', {}),
+                                             self.registry.adapter(row['provider']))
+                    actual = {key: state[key] for key in ('modelId', 'thinkingLevel')
+                              if isinstance(state.get(key), str) and state[key]}
+                    if 'modelId' not in actual:
+                        model = state.get('model')
+                        if isinstance(model, dict):
+                            model = model.get('modelId') or model.get('id')
+                        if isinstance(model, str) and model:
+                            actual['modelId'] = model
+                    if actual:
+                        self.event(sid, tid, 'workflow.agent_state', actual)
             saved = self.store.by_id(sid)['native_id']
             if saved is not None and getattr(driver, 'native_id', None) != saved:
                 slot.failure = '原生 Agent 改变了已绑定会话。'
@@ -352,8 +378,11 @@ class Runtime:
                 slot.filters.clear()
             if slot.driver is not None:
                 self._bind(sid, slot, getattr(slot.driver, 'native_id', None))
-            if status == 'failed' or (status == 'cancelled' and slot.driver is not None and not slot.token):
-                await self._safe_disconnect(sid, slot, 'failed')
+            if workflow or status == 'failed' or (status == 'cancelled' and slot.driver is not None and not slot.token):
+                # A settled workflow turn must not occupy a native process during review or between runs.
+                closed = await self._safe_disconnect(sid, slot, 'workflow_settled' if workflow else 'failed')
+                if workflow and not closed and status != 'failed':
+                    status, error = 'failed', slot.failure
             if status == 'failed' and error is None:
                 error = '原生 Agent 未完成该回合。'
             final = 'failed' if status == 'failed' else ('ready' if slot.driver is not None else 'closed')
@@ -381,6 +410,14 @@ class Runtime:
         self.update(sid, 'cancelling', slot)
         slot.interrupt = asyncio.create_task(self._interrupt(sid, slot, slot.runner))
         return session(self.store.by_id(sid))
+
+    async def stop_task(self, sid, tid):
+        slot = self.slots.get(sid)
+        if slot is not None and slot.tid == tid:
+            self.stop(self.store.by_id(sid))
+            pending = slot.interrupt or slot.runner
+            if pending is not None:
+                await asyncio.shield(pending)
 
     async def _interrupt(self, sid, slot, runner):
         try:
@@ -437,6 +474,8 @@ class Runtime:
         return session(self.store.by_id(sid))
 
     async def resume(self, row, root):
+        if row['workflow'] is not None:
+            raise WorkbenchError(409, '工作流会话只在关联节点执行时连接原生 Agent。')
         if not row['native_id']:
             raise WorkbenchError(409, '该会话还没有可恢复的原生记录。')
         sid = row['id']
@@ -608,6 +647,8 @@ class Runtime:
         return self.settings.view(row['provider'], 'session', row['project_id'], row, self.store.fields(row['id']))
 
     async def configure(self, row, values):
+        if row['workflow'] is not None:
+            raise WorkbenchError(409, '请在工作流节点中配置此会话。')
         sid, provider, pid = row['id'], row['provider'], row['project_id']
         self.ensure_idle(sid)
         slot = self.slots.get(sid)
@@ -682,6 +723,9 @@ class Runtime:
         sid, provider = row['id'], row['provider']
         if name not in ('models', 'state', 'configure', 'compact', 'fork', 'queue', 'steer'):
             raise WorkbenchError(404, '未知 Agent 操作。')
+        workflow = row['workflow'] is not None
+        if workflow and name not in ('models', 'state'):
+            raise WorkbenchError(409, '此会话的上下文由关联工作流管理。')
         if name == 'configure':
             if set(data) != {'values'} or not isinstance(data['values'], dict):
                 raise WorkbenchError(422, '需要提供配置 values 对象。')
@@ -705,7 +749,8 @@ class Runtime:
             active = row['active_task'] is not None and row['status'] in ('running', 'waiting_approval')
             idle_native = row['native_id'] is not None and not row['archived'] and row['status'] not in (
                 'starting', 'running', 'waiting_approval', 'cancelling')
-            state['actions'] = {k: bool(caps[k] and (idle_native if k in ('compact', 'fork') else active)
+            state['actions'] = {k: bool(not workflow and caps[k] and
+                                        (idle_native if k in ('compact', 'fork') else active)
                                         and offered.get(k, True)) for k in ('compact', 'fork', 'queue', 'steer')}
             state['actions']['forkBefore'] = bool(state['actions']['fork'] and offered.get('forkBefore') is True
                                                  and self.store.has_anchors(sid))

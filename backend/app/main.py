@@ -18,6 +18,10 @@ from .models import Collection, Identifier, Resource, ResourceCreate, ResourcePa
 from .projects import Project, ProjectCreate, ProjectOpen, ProjectPatch, Projects, default_state_dir
 from .repository import Repository, initialize
 from .resources import Resources
+from .workflows.api import workflow_router
+from .workflows.engine import WorkflowEngine
+from .workflows.services import WorkflowServices
+from .workflows.store import WorkflowStore
 
 
 LOOPBACK_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", re.IGNORECASE)
@@ -35,16 +39,28 @@ def create_app(state_dir: Path | None = None) -> FastAPI:
     projects = Projects(directory, initialize)
     agents = Runtime(directory)
 
+    def resources(project_id: str) -> Resources:
+        with projects.lock:
+            root, _, _ = projects.locate(project_id)
+        return Resources(Repository(root))
+
+    workflows = WorkflowEngine(WorkflowStore(directory), WorkflowServices(resources, agents))
+
     @asynccontextmanager
     async def lifespan(_app):
         agents.shutting_down = False
         try:
+            workflows.start()
             yield
         finally:
-            await agents.shutdown()
+            try:
+                await workflows.shutdown()
+            finally:
+                await agents.shutdown()
 
     app = FastAPI(title="小说创作工作台", version="0.1.0", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.agents = agents
+    app.state.workflows = workflows
     api = APIRouter(prefix="/api/v1")
     app.add_middleware(CORSMiddleware, allow_origins=DEV_ORIGINS,
                        allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
@@ -90,12 +106,10 @@ def create_app(state_dir: Path | None = None) -> FastAPI:
         return problem(500, "无法访问本地磁盘，请检查项目目录、文件占用和剩余空间。")
 
     @app.exception_handler(sqlite3.Error)
-    async def agent_storage_error(_, _exc):
+    async def storage_error(request, _exc):
+        if request.url.path.startswith("/api/workflows"):
+            return problem(503, "工作流本地记录不可用；请检查数据库和状态目录。")
         return problem(503, "Agent 本地记录不可用；请检查数据库和状态目录。小说功能不受影响。")
-
-    def resources(project_id: str) -> Resources:
-        root, _, _ = projects.locate(project_id)
-        return Resources(Repository(root))
 
     @api.get("/health")
     def health() -> dict[str, str]:
@@ -156,6 +170,7 @@ def create_app(state_dir: Path | None = None) -> FastAPI:
         return Response(status_code=204)
 
     app.include_router(api)
+    app.include_router(workflow_router(workflows, projects, resources))
     return app
 
 

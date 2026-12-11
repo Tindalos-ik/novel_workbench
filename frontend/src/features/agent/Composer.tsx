@@ -9,6 +9,32 @@ import { agent, providerName } from './api'
 import type { AgentResource, Attachment } from './api'
 
 const categories: [Collection, string][] = [['chapters', '章节'], ['outlines', '大纲'], ['worldbuilding', '世界观'], ['characters', '人物'], ['timelines', '时间线'], ['foreshadowing', '伏笔'], ['corpus', '语料']]
+
+export function ResourcePicker({ project, collection, setCollection, collections = categories, term, setTerm, search, close, choose, disabled, filter, showPaths = true }: {
+  project: string; collection: Collection | ''; setCollection: (value: Collection | '') => void; collections?: [Collection, string][]
+  term: string; setTerm: (value: string) => void; search?: React.Ref<HTMLInputElement>; close: () => void
+  choose: (entry: AgentResource) => void; disabled?: (entry: AgentResource) => boolean; filter?: (entry: AgentResource) => boolean
+  showPaths?: boolean
+}) {
+  const resources = useQuery({ queryKey: ['agent', project, 'resources', collection, term.trim()], retry: false,
+    queryFn: ({ signal }) => agent.resources(project, { collection: collection || undefined, q: term.trim() || undefined, limit: 35 }, signal) })
+  const matches = resources.data?.resources.filter(entry => collections.some(([id]) => id === entry.collection) && (!filter || filter(entry)))
+  return <section className="agent-resource-picker" aria-label="引用小说资源">
+    <div className="agent-toolbar">
+      <select aria-label="资源分类" value={collection} onChange={event => setCollection(event.target.value as Collection | '')}>
+        {collections.length > 1 && <option value="">全部资源</option>}
+        {collections.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select>
+      <input ref={search} aria-label="搜索可引用资源" type="search" placeholder="搜索资源名称" value={term} onChange={event => setTerm(event.target.value)} />
+      <button type="button" className="icon-button" aria-label="关闭资源搜索" onClick={close}><X size={15} /></button>
+    </div>
+    {resources.isPending && <p role="status">正在搜索…</p>}
+    {resources.isError && <p className="error-text" role="alert">{showPaths ? explain(resources.error) : '无法搜索小说资源。'} <button type="button" onClick={() => void resources.refetch()}>重试</button></p>}
+    {matches?.map(entry => <button key={`${entry.collection}:${entry.id}`} type="button" className="agent-resource-result" disabled={disabled?.(entry)} onClick={() => choose(entry)}>
+      <span>{entry.title}</span><small>{collections.find(([id]) => id === entry.collection)?.[1]}{showPaths && ` · ${entry.path}`}</small></button>)}
+    {matches?.length === 0 && <p>没有匹配资源。</p>}
+  </section>
+}
 const allowedImages = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
 const allowedText = ['text/plain', 'text/markdown']
 const maxFile = 2 * 1024 * 1024
@@ -57,8 +83,6 @@ export function Composer({ project, draft, change, images, disabled, children }:
   const fileField = useRef<HTMLInputElement>(null)
   const search = useRef<HTMLInputElement>(null)
   const at = useRef<{ start: number; end: number } | undefined>(undefined)
-  const resources = useQuery({ queryKey: ['agent', project, 'resources', collection, term.trim()], enabled: picker, retry: false,
-    queryFn: ({ signal }) => agent.resources(project, { collection: collection || undefined, q: term.trim() || undefined, limit: 35 }, signal) })
   function choose(entry: AgentResource) {
     if (draft.refs.some(r => r.id === entry.id && r.collection === entry.collection)) return
     if (draft.refs.length >= 12) return
@@ -83,21 +107,10 @@ export function Composer({ project, draft, change, images, disabled, children }:
     }
   }
   return <div className="agent-composer" onKeyDown={exit}>
-    {picker && <section className="agent-resource-picker" aria-label="引用小说资源">
-      <div className="agent-toolbar">
-        <select aria-label="资源分类" value={collection} onChange={event => setCollection(event.target.value as Collection | '')}><option value="">全部七类资源</option>
-          {categories.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>
-        <input ref={search} aria-label="搜索可引用资源" type="search" placeholder="搜索资源名称" value={term} onChange={event => setTerm(event.target.value)} />
-        <button type="button" className="icon-button" aria-label="关闭资源搜索" onClick={() => { at.current = undefined; setPicker(false) }}><X size={15} /></button>
-      </div>
-      {resources.isPending && <p role="status">正在搜索…</p>}
-      {resources.isError && <p className="error-text" role="alert">{explain(resources.error)}</p>}
-      {resources.data?.resources.filter(r => r.collection !== 'volumes').map(entry => <button key={`${entry.collection}:${entry.id}`} type="button" className="agent-resource-result"
-        disabled={draft.refs.length >= 12 || draft.refs.some(ref => ref.collection === entry.collection && ref.id === entry.id)} onClick={() => choose(entry)}>
-        <span>{entry.title}</span><small>{categories.find(([id]) => id === entry.collection)?.[1]} · {entry.path}</small></button>)}
-      {resources.data && !resources.data.resources.some(resource => resource.collection !== 'volumes') && <p>没有匹配资源。</p>}
-      {draft.refs.length >= 12 && <p>最多引用 12 个资源。</p>}
-    </section>}
+    {picker && <ResourcePicker project={project} collection={collection} setCollection={setCollection} term={term} setTerm={setTerm} search={search}
+      close={() => { at.current = undefined; setPicker(false) }} choose={choose}
+      disabled={entry => draft.refs.length >= 12 || draft.refs.some(ref => ref.collection === entry.collection && ref.id === entry.id)} />}
+    {picker && draft.refs.length >= 12 && <p>最多引用 12 个资源。</p>}
     {(draft.refs.length > 0 || draft.files.length > 0) && <ul className="agent-chips" aria-label="待发送引用和附件">
       {draft.refs.map(ref => <li key={`${ref.collection}:${ref.id}`} title={ref.path}><AtSign size={12} />{ref.title}<button type="button" className="icon-button" aria-label={`移除引用：${ref.title}`}
         onClick={() => change({ ...draft, refs: draft.refs.filter(item => item !== ref) })}><X size={13} /></button></li>)}

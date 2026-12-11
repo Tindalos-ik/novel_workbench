@@ -133,7 +133,9 @@ test('Agent：真实 HTTP 历史分页、过期审批不复活、安全富文本
   await text(chat(page), '消息内容').fill('@潮声');
   const picker = chat(page).getByRole('region', { name: '引用小说资源' });
   await picker.getByLabel('资源分类').selectOption('chapters');
-  await picker.getByRole('button', { name: /潮声手稿/ }).click();
+  const candidate = picker.getByRole('button', { name: /潮声手稿/ });
+  await expect(candidate).toContainText(path);
+  await candidate.click();
   await expect(text(chat(page), '消息内容')).toHaveValue('');
   await button(chat(page), '移除引用：潮声手稿').click();
   await expect(chat(page).getByRole('list', { name: '待发送引用和附件' })).toHaveCount(0);
@@ -144,6 +146,46 @@ test('Agent：真实 HTTP 历史分页、过期审批不复活、安全富文本
   await button(instructions, '保存项目指令').click();
   await expect(instructions.getByText(/已保存到磁盘/)).toBeVisible();
   expect(await readFile(join(root, '.omp', 'AGENTS.md'), 'utf8')).toBe('# 真实项目指令测试\n');
+});
+
+test('Agent：全新项目默认 Antigravity，不可用时不改选其他适配器', async ({ page, request, app }) => {
+  await projectFor(page, app);
+  const pid = projectId(page);
+  const preferences = { defaultProvider: null, effectiveDefaultProvider: 'agy' };
+  expect(await api(request, app.url, pid, '/preferences?scope=global')).toEqual(preferences);
+  expect(await api(request, app.url, pid, '/preferences?scope=project')).toEqual(preferences);
+  // Control executable discovery only. Creating a session does not launch the executable.
+  records(app.root, db => {
+    const install = db.prepare('INSERT INTO executables(provider, path) VALUES (?, ?)');
+    install.run('agy', join(app.root, 'missing-agy.exe'));
+    install.run('omp', process.execPath);
+  });
+  await button(page, 'Agent').click();
+  await button(page, '新建会话').click();
+  const create = dialog(page, '新建 Agent 会话');
+  const adapter = create.getByLabel('Agent 适配器');
+  await expect(adapter.locator('option[value="omp"]')).toBeEnabled();
+  await expect(create.getByText(/默认 Agent（Antigravity）不可用，请选择其他适配器/)).toBeVisible();
+  await expect(adapter).toHaveValue('');
+  await expect(button(create, '创建会话')).toBeDisabled();
+  expect(await api(request, app.url, pid, '/sessions')).toEqual([]);
+  await button(create, '取消').click();
+
+  const installed = await request.put(`${app.url}${agentUrl}/providers/agy/executable`, {
+    headers: { 'X-Workbench-Agent': '1' }, data: { path: process.execPath },
+  });
+  expect(installed.ok()).toBe(true);
+  await page.reload();
+  await button(page, '新建会话').click();
+  await expect(adapter).toHaveValue('agy');
+  await text(create, '会话名称').fill('默认 Agent 会话');
+  await button(create, '创建会话').click();
+  await expect(chat(page).getByRole('heading', { name: '默认 Agent 会话' })).toBeVisible();
+  const sid = new URL(page.url()).searchParams.get('session');
+  expect(await api(request, app.url, pid, `/sessions/${sid}`)).toMatchObject({
+    provider: 'agy', connected: false, hasNativeSession: false,
+  });
+  expect(await api(request, app.url, pid, '/preferences?scope=project')).toEqual(preferences);
 });
 
 test('Agent：真实全局和项目默认设置、会话创建分组检索和归档', async ({ page, request, app }) => {

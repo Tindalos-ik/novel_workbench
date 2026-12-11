@@ -12,7 +12,7 @@ export interface Field {
 }
 export interface Config { values: Values; effective: Values; fields: Field[]; sources: Record<string, string> }
 export type Scope = 'global' | 'project' | 'session'
-export interface Preferences { defaultProvider: string | null; effectiveDefaultProvider: string | null }
+export interface Preferences { defaultProvider: string | null; effectiveDefaultProvider: string }
 export interface Connection { status: 'ready' | 'unavailable' | 'failed'; checkedAt: string; detail?: string | null }
 export interface Provider {
   id: string; available: boolean; path: string | null; version: string | null; probeStatus: string
@@ -27,6 +27,7 @@ export type Status = keyof typeof statusLabels
 export interface Session {
   id: string; projectId: string; provider: string; title: string; group: string; archived: boolean; cwd: string
   status: Status; connected: boolean; hasNativeSession: boolean; activeTaskId: string | null; createdAt: string; updatedAt: string
+  source?: 'chat' | 'workflow'; workflow?: { workflow_id: string; execution_id: string; node_id: string; attempt_id: string }
 }
 export interface Task {
   id: string; sessionId: string; status: Status | 'completed' | 'cancelled'; createdAt: string; startedAt: string | null; finishedAt: string | null; error: string | null

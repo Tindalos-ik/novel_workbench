@@ -1,4 +1,4 @@
-import { BookOpen, Bot, Boxes, Clapperboard, Compass, GitBranch, Hourglass, UsersRound } from 'lucide-react'
+import { BookOpen, Bot, Boxes, Clapperboard, Compass, GitBranch, Hourglass, UsersRound, Workflow } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { ComponentType } from 'react'
 import type { Collection, ModuleProps, Resource } from '../../shared/workbench'
@@ -7,8 +7,9 @@ import { OutlineDetails, OutlinesSidebar } from '../../features/outlines/Outline
 import { LibraryDetails, LibrarySidebar } from '../../features/library'
 
 export type ResourceModuleId = Exclude<Collection, 'volumes'>
-export type ModuleId = ResourceModuleId | 'agent'
+export type ModuleId = ResourceModuleId | 'agent' | 'workflows'
 export const agentModule = { id: 'agent', label: 'Agent', icon: Bot } as const
+export const workflowModule = { id: 'workflows', label: '工作流', icon: Workflow } as const
 interface WorkbenchModule {
   id: ResourceModuleId; label: string; icon: LucideIcon; collections: Collection[]; split?: boolean
   Sidebar: ComponentType<ModuleProps & { wordsFor: (collection: Collection, resource: Resource) => number }>

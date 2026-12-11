@@ -12,12 +12,15 @@ from app.agents.process import ChildProcess
 from app.agents.providers import agy
 from app.agents.providers._jsonrpc import NativeError, Rejected
 from app.agents.registry import candidates, valid_executable
+from workflow_fixtures import WorkflowAPI, ref
 
 
 _DOUBLE = r'''
 import json, sys
 from pathlib import Path
 sid='agy-native-session'; branch='agy-native-branch'; marker=Path(sys.argv[1]); pending=None
+workflow_resume=sys.argv[2] if len(sys.argv)>2 else None
+restored=False
 model,thinking,mode='test-family','high','default'
 
 def out(**frame): print(json.dumps(dict(jsonrpc='2.0',**frame)),flush=True)
@@ -35,12 +38,22 @@ for line in sys.stdin:
     assert req['jsonrpc']=='2.0'
     if t=='initialize':
         assert p['protocolVersion']==1 and p['clientCapabilities']=={}
+        caps={'close':{}}
+        if workflow_resume is None:
+            caps.update(resume={},fork={})
+        elif workflow_resume=='resume':
+            caps['resume']={}
         reply({'protocolVersion':1,'agentInfo':{'name':'Antigravity ACP Server'},'agentCapabilities':{
-            'loadSession':True,'sessionCapabilities':{'resume':{},'fork':{},'close':{}},'promptCapabilities':{'image':True}}})
+            'loadSession':workflow_resume in (None,'load'),'sessionCapabilities':caps,'promptCapabilities':{'image':True}}})
     elif t=='session/new':
-        assert p['mcpServers']==[]; marker.touch(); reply({'sessionId':sid,'configOptions':fields()})
-    elif t=='session/resume':
-        assert p['sessionId']==sid and marker.is_file(); chunk('STALE_HISTORY_DONT_REPLAY')
+        assert p['mcpServers']==[]
+        marker.touch(exist_ok=workflow_resume is None)
+        reply({'sessionId':sid,'configOptions':fields()})
+    elif t in ('session/resume','session/load'):
+        assert t==f'session/{workflow_resume or "resume"}'
+        assert p['sessionId']==sid and marker.is_file()
+        restored=True
+        chunk('STALE_HISTORY_DONT_REPLAY')
         reply({'sessionId':sid,'configOptions':fields()})
     elif t=='session/fork': assert p['sessionId']==sid; reply({'sessionId':branch,'configOptions':fields()})
     elif t=='session/close': reply({})
@@ -53,6 +66,14 @@ for line in sys.stdin:
         update('config_option_update',configOptions=fields()); reply({'configOptions':fields()})
     elif t=='session/prompt':
         text=p['prompt'][0]['text']
+        if workflow_resume is not None:
+            if restored:
+                assert 'REVIEW_SENTINEL' in text and 'DRAFT_SOURCE_SENTINEL' not in text
+                chunk('Revised draft.')
+            else:
+                assert 'DRAFT_SOURCE_SENTINEL' in text and 'REVIEW_SENTINEL' not in text
+                chunk('First draft.')
+            prompt_reply(req['id']); continue
         if text=='terms':
             for part in ('You do not ', 'have a valid ', 'license of this product. https://accounts.invalid/verify?secret=NOPE (#35', '01)'):
                 chunk(part)
@@ -175,6 +196,57 @@ def test_agy_native_approval_projection_resume_and_license(tmp_path, monkeypatch
             await agy.PROVIDER.open(exe,other,state,sid,{},emit)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('resume', ['resume', 'load', 'none'])
+def test_default_agy_runs_copied_template_and_respects_negotiated_draft_resume(client, book, tmp_path, monkeypatch, resume):
+    script = tmp_path / 'agy-acp.py'
+    script.write_text(_DOUBLE, encoding='utf8')
+    exe = Path(sys.executable).resolve()
+
+    async def launch(executable, argv, *, cwd):
+        assert executable == exe and argv == ('acp', '--sandbox', '--disable-telemetry')
+        return await ChildProcess.start(exe, ['-X', 'utf8', str(script), str(tmp_path / 'native-history'), resume], cwd=cwd)
+
+    monkeypatch.setattr(agy, 'launch', launch)
+    api = WorkflowAPI(client, book.project['id'])
+    api.agent('PUT', '/providers/agy/executable', {'path': str(exe)})
+    for template in api.call('GET', '/templates'):
+        assert api.call('POST', '/validate', template) == {'valid': True, 'errors': []}, template['id']
+    preset = next(item for item in api.call('GET', '/templates') if item['id'] == 'prose-polishing')
+    graph = api.create(preset)
+    volume = book.create('volumes', 'volume')
+    chapter = book.create('chapters', 'chapter', parent_id=volume['id'], body='正式正文。\n')
+    run_id = api.start(graph, chapter=ref('chapters', chapter), requirements='DRAFT_SOURCE_SENTINEL')
+    waiting = api.wait(run_id, 'waiting_review')
+    first = waiting['nodes']['polish']['attempts'][-1]
+    assert first['output'] == 'First draft.' and first['metadata']['provider'] == 'agy'
+    sid = first['session_id']
+    api.agent('PUT', '/preferences?scope=project', {'defaultProvider': 'omp'})
+    assert api.call('GET', f"/{graph['id']}") == graph
+    response = api.control(run_id, 'review', decision='revise', feedback='REVIEW_SENTINEL')
+    assert response.status_code == 200, response.text
+
+    if resume == 'none':
+        failed = api.wait(run_id, 'failed')
+        assert '不支持该操作' in failed['nodes']['polish']['attempts'][-1]['error']
+        assert [session['id'] for session in api.agent('GET', '/sessions')] == [sid]
+        assert api.call('GET', f'/artifacts?execution_id={run_id}') == []
+        return
+
+    revised = api.wait(run_id, 'waiting_review')
+    second = revised['nodes']['polish']['attempts'][-1]
+    assert second['output'] == 'Revised draft.' and second['session_id'] == sid
+    assert second['metadata']['native_session_id'] == first['metadata']['native_session_id']
+    assert revised['snapshot'] == waiting['snapshot']
+    session = api.agent('GET', f'/sessions/{sid}')
+    assert session['provider'] == 'agy' and not session['connected'] and session['hasNativeSession']
+    response = api.control(run_id, 'review', decision='approve')
+    assert response.status_code == 200, response.text
+    api.wait(run_id, 'completed')
+    [artifact] = api.call('GET', f'/artifacts?execution_id={run_id}')
+    assert artifact['content'] == 'Revised draft.'
+    assert book.get('chapters', chapter) == chapter
 
 
 @pytest.mark.skipif(os.getenv('NOVEL_WORKBENCH_AGY_LIVE')!='1',reason='requires installed Agy native profile')
