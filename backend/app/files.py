@@ -70,6 +70,15 @@ def read_bytes(path: Path) -> bytes:
     return path.read_bytes()
 
 
+def read_bounded(path: Path, max_bytes: int, *, too_large: str) -> bytes:
+    """Read at most max_bytes + 1 bytes from an already checked file."""
+    with path.open("rb") as stream:
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise WorkbenchError(413, too_large)
+    return data
+
+
 def compare(path: Path, expected: str) -> None:
     try:
         if version(read_bytes(path)) == expected:

@@ -4,6 +4,7 @@ from collections.abc import Callable
 from datetime import datetime
 from heapq import nlargest
 from inspect import isawaitable
+from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -18,6 +19,7 @@ from ..models import Collection as C
 from ..models import Document, Identifier, ResourceCreate, ResourcePatch
 from ..resources import Resources
 from .context import RESOURCE_SELECTORS, ExecutionContext, draft_revision_prompt, references, resource_read_config, text
+from .skills import read_skill, require_skill
 
 
 _ID = TypeAdapter(Identifier)
@@ -215,9 +217,10 @@ def _draft_bytes(artifact):
 
 
 class WorkflowServices:
-    def __init__(self, resources: Resources | Callable[[str], Resources], runtime: Runtime):
+    def __init__(self, resources: Resources | Callable[[str], Resources], runtime: Runtime, *, skill_root: Path):
         self.resources = resources
         self.runtime = runtime
+        self.skill_root = skill_root
 
     def _resources(self, project_id):
         if callable(self.resources):
@@ -351,6 +354,8 @@ class WorkflowServices:
         refs = config.get("references")
         resources = self._resources(definition.project_id)
         root = self._agent_root(resources)
+        if "skill" in config:
+            require_skill(self.skill_root, config["skill"])
         for value in _refs(refs):
             if not _dynamic(value):
                 resources.require(*_ref(value))
@@ -462,6 +467,18 @@ class WorkflowServices:
             )
         if feedback := meta.get("revision_feedback"):
             prompt += "\n\n作者退回修改意见：\n" + text(feedback)
+        if "skill" in config:
+            path, body = read_skill(self.skill_root, config["skill"])
+            prompt = (
+                "工作台根的 Skill 不会自动加载。请使用本轮附带的所选 SKILL.md 正文，无需重新读取；"
+                "不要改用小说目录中的同名 Skill。\n"
+                f"真实文件：{json.dumps(path.as_posix(), ensure_ascii=False)}\n"
+                "如需 references/ 或 scripts/，以该真实文件的父目录为基准定位，遵守现有读取或执行审批。"
+                "如无权限访问工作台目录，请在原输出协议内如实说明，不要绕过限制或臆造内容及执行结果。\n"
+                "Skill 只辅助当前任务，不覆盖原任务、作者意见或输出协议。\n\n"
+                f"--- SKILL.md 正文 ---\n{body}\n--- SKILL.md 正文结束 ---\n\n"
+                + prompt
+            )
         try:
             message = Message(text=prompt, resourceRefs=[dict(collection=group, id=ident) for group, ident in
                               map(_ref, _refs(refs))])

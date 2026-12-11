@@ -1,18 +1,25 @@
 """ACP tests with a stdio protocol double and an opt-in native connection smoke."""
 
 import asyncio
+import json
 import os
+import socket
 import sys
 import time
 from pathlib import Path
+from threading import Thread
 
 import pytest
+import uvicorn
+from httpx2 import Client
 
 from app.agents.process import ChildProcess
 from app.agents.providers import agy
 from app.agents.providers._jsonrpc import NativeError, Rejected
 from app.agents.registry import candidates, valid_executable
-from workflow_fixtures import WorkflowAPI, ref
+from app.main import create_app
+from conftest import Book
+from workflow_fixtures import BASE, WorkflowAPI, definition, node, ref
 
 
 _DOUBLE = r'''
@@ -20,6 +27,7 @@ import json, sys
 from pathlib import Path
 sid='agy-native-session'; branch='agy-native-branch'; marker=Path(sys.argv[1]); pending=None
 workflow_resume=sys.argv[2] if len(sys.argv)>2 else None
+prompt_log=Path(sys.argv[3]) if len(sys.argv)>3 else None
 restored=False
 model,thinking,mode='test-family','high','default'
 
@@ -36,6 +44,8 @@ def fields():
 for line in sys.stdin:
     req=json.loads(line); t=req.get('method'); p=req.get('params',{})
     assert req['jsonrpc']=='2.0'
+    if prompt_log is not None and t in ('session/new', 'session/resume', 'session/load'):
+        assert Path(p['cwd']) == Path.cwd() and p['mcpServers'] == []
     if t=='initialize':
         assert p['protocolVersion']==1 and p['clientCapabilities']=={}
         caps={'close':{}}
@@ -67,12 +77,18 @@ for line in sys.stdin:
     elif t=='session/prompt':
         text=p['prompt'][0]['text']
         if workflow_resume is not None:
+            if prompt_log is not None:
+                with prompt_log.open('a', encoding='utf8') as stream:
+                    stream.write(json.dumps(p['prompt']) + '\n')
+            else:
+                assert '.agents/skills/' not in text
+            structured = '仅返回一个 JSON 对象' in text
             if restored:
                 assert 'REVIEW_SENTINEL' in text and 'DRAFT_SOURCE_SENTINEL' not in text
-                chunk('Revised draft.')
+                chunk('{"draft":"Revised draft."}' if structured else 'Revised draft.')
             else:
                 assert 'DRAFT_SOURCE_SENTINEL' in text and 'REVIEW_SENTINEL' not in text
-                chunk('First draft.')
+                chunk('{"draft":"First draft."}' if structured else 'First draft.')
             prompt_reply(req['id']); continue
         if text=='terms':
             for part in ('You do not ', 'have a valid ', 'license of this product. https://accounts.invalid/verify?secret=NOPE (#35', '01)'):
@@ -215,6 +231,9 @@ def test_default_agy_runs_copied_template_and_respects_negotiated_draft_resume(c
         assert api.call('POST', '/validate', template) == {'valid': True, 'errors': []}, template['id']
     preset = next(item for item in api.call('GET', '/templates') if item['id'] == 'prose-polishing')
     graph = api.create(preset)
+    unused = book.root / '.agents' / 'skills' / 'unused' / 'SKILL.md'
+    unused.parent.mkdir(parents=True)
+    unused.write_text('UNSELECTED_SKILL', encoding='utf8')
     volume = book.create('volumes', 'volume')
     chapter = book.create('chapters', 'chapter', parent_id=volume['id'], body='正式正文。\n')
     run_id = api.start(graph, chapter=ref('chapters', chapter), requirements='DRAFT_SOURCE_SENTINEL')
@@ -247,6 +266,134 @@ def test_default_agy_runs_copied_template_and_respects_negotiated_draft_resume(c
     [artifact] = api.call('GET', f'/artifacts?execution_id={run_id}')
     assert artifact['content'] == 'Revised draft.'
     assert book.get('chapters', chapter) == chapter
+
+
+@pytest.fixture
+def skill_http_book(tmp_path, workbench_root):
+    app = create_app(tmp_path / 'state')
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level='error', timeout_graceful_shutdown=3))
+        thread = Thread(target=server.run, kwargs={'sockets': [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert server.started
+            with Client(base_url=f'http://127.0.0.1:{port}', timeout=5, trust_env=False) as client:
+                yield Book(client, tmp_path / 'novel')
+        finally:
+            server.should_exit = True
+            thread.join(timeout=6)
+            assert not thread.is_alive()
+
+
+def test_agy_sends_workbench_skill_in_first_turn_revision_and_retry(skill_http_book, workbench_root, tmp_path, monkeypatch):
+    book = skill_http_book
+    script = tmp_path / 'agy-acp.py'
+    script.write_text(_DOUBLE, encoding='utf8')
+    exe = Path(sys.executable).resolve()
+    log = tmp_path / 'sent-prompts.jsonl'
+    launches = []
+
+    async def launch(executable, argv, *, cwd):
+        assert executable == exe and argv == ('acp', '--sandbox', '--disable-telemetry')
+        assert cwd == book.root.resolve()
+        launches.append(cwd)
+        return await ChildProcess.start(exe, ['-X', 'utf8', str(script), str(tmp_path / 'native-history'),
+                                             'resume', str(log)], cwd=cwd)
+
+    def sent_prompts():
+        prompts = [json.loads(line) for line in log.read_text(encoding='utf8').splitlines()]
+        return [blocks[0]['text'] for blocks in prompts]
+
+    monkeypatch.setattr(agy, 'launch', launch)
+    selected = workbench_root / '.agents/skills/editorial/SKILL.md'
+    initial_body = '# 工作台校对\r\n先核对雨量 WORKBENCH_FIRST。'
+    revision_body = '# 工作台校对\n改为核对水位 WORKBENCH_REVISION。'
+    retry_body = '# 工作台校对\n最后核对潮位 WORKBENCH_RETRY。'
+    for path, body in (
+        (selected, initial_body),
+        (workbench_root / '.agents/skills/secret-other/SKILL.md', 'UNSELECTED_WORKBENCH'),
+        (book.root / '.agents/skills/editorial/SKILL.md', 'SAME_NAME_NOVEL'),
+        (book.root / '.agents/skills/novel-only/SKILL.md', 'NOVEL_ONLY'),
+    ):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(body.encode('utf8'))
+    api = WorkflowAPI(book.client, book.project['id'])
+    catalog = book.client.get(f'{BASE}/skills', params={'project_id': book.project['id']})
+    assert catalog.status_code == 200
+    assert catalog.json() == [dict(id=name, name=name) for name in ('editorial', 'secret-other')]
+    api.agent('PUT', '/providers/agy/executable', {'path': str(exe)})
+    directive = '保留原意，提交完整稿件。'
+    graph = api.create(definition(
+        node('writer', 'agent', provider='agy', prompt=directive + '\n\nDRAFT_SOURCE_SENTINEL',
+             session='shared', session_key='draft:writer', revision_prompt=directive,
+             format='json', schema={'draft': 'string'}),
+        node('author', 'review', revision_node='writer'),
+    ))
+    route = f"/{graph['id']}"
+    assert 'skill' not in api.call('GET', route)['nodes'][1]['config']
+    graph['nodes'][1]['config']['skill'] = 'editorial'
+    api.call('PUT', route, graph)
+    reopened = api.call('GET', route)
+    assert reopened['nodes'][1]['config']['skill'] == 'editorial'
+    assert api.call('POST', '/validate', reopened) == {'valid': True, 'errors': []}
+
+    run_id = api.start(reopened)
+    run = api.wait(run_id, 'waiting_review')
+    first = run['nodes']['writer']['attempts'][-1]
+    assert first['output'] == {'draft': 'First draft.'}
+    assert run['snapshot']['nodes'][1]['config']['skill'] == 'editorial'
+
+    selected.write_bytes(revision_body.encode('utf8'))
+    assert api.control(run_id, 'review', decision='revise', feedback='REVIEW_SENTINEL_1').status_code == 200
+    second = api.wait(run_id, 'waiting_review')['nodes']['writer']['attempts'][-1]
+    assert second['session_id'] == first['session_id'] and second['output'] == {'draft': 'Revised draft.'}
+
+    for count, data, error in (
+        (3, b'\xff', 'UTF-8'),
+        (4, b'x' * 24_001, '超过 24,000 字节'),
+        (5, None, '不存在'),
+    ):
+        if data is None:
+            selected.unlink()
+        else:
+            selected.write_bytes(data)
+        if count == 3:
+            response = api.control(run_id, 'review', decision='revise', feedback='REVIEW_SENTINEL_2')
+        else:
+            response = api.control(run_id, 'retry', node_id='writer')
+        assert response.status_code == 200, response.text
+        failed = api.wait(run_id, 'failed')['nodes']['writer']['attempts']
+        assert len(failed) == count and error in failed[-1]['error']
+        assert 'task_id' not in failed[-1] and len(launches) == len(sent_prompts()) == 2
+
+    rejected = api.call('POST', route + '/runs', {'inputs': {}}, status=422)
+    assert rejected['errors'][0]['node_id'] == 'writer' and '不存在' in rejected['errors'][0]['message']
+    assert api.call('GET', route)['nodes'][1]['config']['skill'] == 'editorial'
+    assert api.call('GET', f"/skills?project_id={book.project['id']}") == [dict(id='secret-other', name='secret-other')]
+    selected.write_bytes(retry_body.encode('utf8'))
+    assert api.control(run_id, 'retry', node_id='writer').status_code == 200
+    revised = api.wait(run_id, 'waiting_review')['nodes']['writer']['attempts'][-1]
+    assert revised['session_id'] == first['session_id'] and revised['output'] == {'draft': 'Revised draft.'}
+    initial, compact, retried = sent_prompts()
+    assert directive + '\n\nDRAFT_SOURCE_SENTINEL' in initial and 'REVIEW_SENTINEL' not in initial
+    for prompt, note in ((compact, 'REVIEW_SENTINEL_1'), (retried, 'REVIEW_SENTINEL_2')):
+        assert '修订本会话上一轮交付的同一稿件' in prompt and directive in prompt
+        assert note in prompt and 'DRAFT_SOURCE_SENTINEL' not in prompt and 'First draft.' not in prompt
+    for prompt, body in zip((initial, compact, retried), (initial_body, revision_body, retry_body), strict=True):
+        assert prompt.count(body) == 1 and prompt.count('WORKBENCH_') == 1
+        assert '仅返回一个 JSON 对象' in prompt and '"draft": "string"' in prompt
+        assert f'真实文件："{selected.resolve().as_posix()}"' in prompt
+        assert '不会自动加载' in prompt and '无需重新读取' in prompt
+        assert '真实文件的父目录' in prompt and '读取或执行审批' in prompt and '如实说明' in prompt
+        assert 'UNSELECTED_WORKBENCH' not in prompt and 'SAME_NAME_NOVEL' not in prompt and 'NOVEL_ONLY' not in prompt
+        assert str(book.root) not in prompt and book.root.as_posix() not in prompt
+    assert api.control(run_id, 'review', decision='approve').status_code == 200
+    api.wait(run_id, 'completed')
 
 
 @pytest.mark.skipif(os.getenv('NOVEL_WORKBENCH_AGY_LIVE')!='1',reason='requires installed Agy native profile')

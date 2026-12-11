@@ -9,6 +9,7 @@ from pydantic import Field, JsonValue, StringConstraints, model_validator
 from ..errors import WorkbenchError, invalid
 from ..models import Collection, Input, utcnow
 from .context import KEY, references, resource_read_config
+from .skills import selected_skill
 
 Key = Annotated[str, StringConstraints(pattern=rf"^{KEY}$", max_length=100)]
 PortType = Literal["any", "string", "number", "boolean", "object", "array", "resource", "artifact"]
@@ -225,6 +226,11 @@ def validate(definition: Definition) -> list[dict]:
             continue
         for message in spec.check(node.config):
             issue("config", message, node.id)
+        if "skill" in node.config:
+            try:
+                selected_skill(node.config, node.type)
+            except WorkbenchError as exc:
+                issue("agent_skill", exc.detail, node.id)
         if node.type == "start" and "resources" in node.config:
             entries = node.config["resources"]
             start_resource_ids[node.id] = {
@@ -340,14 +346,17 @@ def validate(definition: Definition) -> list[dict]:
             if port.required and port.id not in incoming_ports[node.id]:
                 issue("required_port", f"缺少必要的输入端口连接：{port.id}。", node.id)
         upstream = closure(node.id, incoming) - {node.id}
+        config = node.config
+        if "skill" in config:
+            config = {key: value for key, value in config.items() if key != "skill"}
         if node.id in start_resource_ids and isinstance(entries := node.config["resources"], list):
-            check_references({key: value for key, value in node.config.items() if key != "resources"},
+            check_references({key: value for key, value in config.items() if key != "resources"},
                              upstream, incoming_ports[node.id], node.id)
             for entry in entries:
                 if isinstance(entry, dict):
                     check_references(resource_read_config(entry), upstream, incoming_ports[node.id], node.id)
         else:
-            check_references(node.config, upstream, incoming_ports[node.id], node.id)
+            check_references(config, upstream, incoming_ports[node.id], node.id)
         target = node.config.get("revision_node") if node.type == "review" else None
         if target and (not isinstance(target, str) or target not in upstream or nodes[target].type != "agent"):
             issue("review_target", "退回目标必须是上游 Agent 节点。", node.id)

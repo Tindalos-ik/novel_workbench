@@ -3,7 +3,7 @@ import binascii
 from pathlib import Path
 
 from ..errors import WorkbenchError
-from ..files import checked, version, write_atomic
+from ..files import checked, read_bounded, version, write_atomic
 from ..models import Collection
 from ..repository import Repository
 from .public import redact
@@ -149,10 +149,7 @@ def instructions(root, provider, *, update=None):
     parent_exists = path.parent == root or checked(path.parent, directory=True, missing=True)
     present = parent_exists and checked(path, directory=False, missing=True)
     if present:
-        with path.open('rb') as stream:
-            data = stream.read(24001)
-        if len(data) > 24000:
-            raise WorkbenchError(413, '项目指令文件超过 24,000 字节。')
+        data = read_bounded(path, 24000, too_large='项目指令文件超过 24,000 字节。')
         try:
             text = data.decode('utf-8')
         except UnicodeError:

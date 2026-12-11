@@ -231,24 +231,27 @@ function AgentSkill({ project, value, change }: { project: string; value: string
   const hint = useId()
   const skills = useQuery({ queryKey: [...workflowKey(project), 'skills'], queryFn: ({ signal }) => workflows.skills(project, signal), staleTime: 0 })
   const options = skills.isError ? undefined : skills.data
+  const redactedSkill = '/'
+  const selected = /[/\\]/.test(value) ? redactedSkill : value
+  const selectedName = selected === redactedSkill ? '无效的 Skill 标识' : value
   const unmatched = !!value && !options?.some(skill => skill.id === value)
   const missing = unmatched && !!options
   const empty = options?.length === 0
   return <div className="wf-stack">
-    <label className="wf-field">选择 Skill<select value={value} aria-describedby={missing || empty ? hint : undefined}
-      onChange={event => change(event.target.value || undefined)}>
+    <label className="wf-field">选择 Skill<select value={selected} aria-describedby={hint}
+      onChange={event => { if (event.target.value !== redactedSkill) change(event.target.value || undefined) }}>
       <option value="">不指定</option>
-      {unmatched && <option value={value}>{missing ? `${value}（未找到）` : value}</option>}
+      {unmatched && <option value={selected}>{selectedName}{missing && '（未找到）'}</option>}
       {options?.map(skill => <option key={skill.id} value={skill.id}>{skill.name}</option>)}
     </select></label>
-    {skills.isPending && <small role="status" className="muted">正在读取项目 Skill 列表…</small>}
-    {skills.isError && <p role="alert" className="error-text">无法读取项目 Skill 列表。 <button type="button" disabled={skills.isFetching}
+    {skills.isPending && <small role="status" className="muted">正在读取工作台 Skill 列表…</small>}
+    {skills.isError && <p role="alert" className="error-text">无法读取工作台 Skill 列表。 <button type="button" disabled={skills.isFetching}
       onClick={() => void skills.refetch()}>重试读取 Skill 列表</button></p>}
-    {(missing || empty) && <small id={hint} className="muted">
-      {empty && '此项目没有可选 Skill。'}
-      {missing && '未找到当前选择，已保留；可改选或选择「不指定」清空。'}
-      请在项目目录下放置 <code>.agents/skills/&lt;名称&gt;/SKILL.md</code>。
-    </small>}
+    {empty && <small className="muted">工作台没有可选 Skill。</small>}
+    {missing && <small className="muted">未找到当前选择，已保留；可改选或选择「不指定」清空。</small>}
+    <small id={hint} className="muted">
+      所有小说共用 Skill。请在工作台根目录（novel_workbench）下放置 <code>.agents/skills/&lt;名称&gt;/SKILL.md</code>，不读取小说目录中的 Skill。
+    </small>
   </div>
 }
 function Conditions({ definition, node, change }: { definition: Definition; node: WorkflowNode; change: ConfigChange }) {

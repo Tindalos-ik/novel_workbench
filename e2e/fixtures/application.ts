@@ -1,5 +1,5 @@
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -70,12 +70,14 @@ async function stopTree(child: ChildProcess) {
 interface Application {
   url: string;
   root: string;
+  workbenchRoot: string;
   restart(): Promise<void>;
 }
 
 export const test = base.extend<{ app: Application }>({
   app: async ({}, use, testInfo) => {
     const root = await mkdtemp(join(await realpath(tmpdir()), 'novel-workbench-e2e-'));
+    const workbenchRoot = join(root, 'novel_workbench');
     const services: Service[] = [];
     let api: Service;
     let web: Service;
@@ -84,7 +86,7 @@ export const test = base.extend<{ app: Application }>({
 
     async function start() {
       api = spawnService('FastAPI', python, ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', apiPort], backend,
-        { NOVEL_WORKBENCH_STATE_DIR: join(root, 'app-state'), PYTHONDONTWRITEBYTECODE: '1', PYTHONIOENCODING: 'utf-8' },
+        { NOVEL_WORKBENCH_ROOT: workbenchRoot, NOVEL_WORKBENCH_STATE_DIR: join(root, 'app-state'), PYTHONDONTWRITEBYTECODE: '1', PYTHONIOENCODING: 'utf-8' },
         /Uvicorn running on (http:\/\/127\.0\.0\.1:\d+)/);
       services.push(api);
       const apiUrl = await api.ready;
@@ -98,8 +100,9 @@ export const test = base.extend<{ app: Application }>({
     }
 
     try {
+      await mkdir(workbenchRoot);
       const url = await start();
-      await use({ url, root, restart: async () => { await web.stop(); await api.stop(); await start(); } });
+      await use({ url, root, workbenchRoot, restart: async () => { await web.stop(); await api.stop(); await start(); } });
     } finally {
       try {
         const stopResults = await Promise.allSettled(services.map(service => service.stop()));

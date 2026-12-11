@@ -5,6 +5,14 @@ from app.main import create_app
 
 
 @pytest.fixture
+def workbench_root(tmp_path, monkeypatch):
+    root = tmp_path / "workbench-code"
+    root.mkdir()
+    monkeypatch.setenv("NOVEL_WORKBENCH_ROOT", str(root))
+    return root
+
+
+@pytest.fixture
 def client(tmp_path):
     with TestClient(create_app(tmp_path / "state"), base_url="http://127.0.0.1") as client:
         yield client

@@ -8,6 +8,7 @@ from ..errors import WorkbenchError, invalid
 from ..models import Collection, Identifier, Input, reject_null
 from .definition import UNSUPPORTED_RESOURCE_CODE, Definition, registry, unsupported_resource_nodes, validate, validate_inputs
 from .engine import WorkflowEngine
+from .skills import list_skills
 from .store import conflict, now
 from .templates import templates
 
@@ -102,6 +103,12 @@ def workflow_router(engine: WorkflowEngine, projects, resources):
     @router.post('', status_code=201)
     async def create(project_id: Project, body: DefinitionBody):
         return save(project_id, body)
+
+    @router.get('/skills')
+    def available_skills(project_id: Annotated[Identifier, Query()]) -> list[dict[str, str]]:
+        with projects.lock:
+            projects.locate(project_id)
+        return list_skills(services.skill_root)
 
     @router.get('/templates')
     async def available_templates(project_id: Project):

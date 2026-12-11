@@ -7,6 +7,7 @@ from typing import Any
 from ..errors import invalid
 from .context import KEY, RESOURCE_SELECTORS, ExecutionContext, draft_revision_prompt, text
 from .definition import Node, Port, is_type
+from .skills import selected_skill
 
 
 @dataclass(slots=True)
@@ -80,7 +81,12 @@ def structured(content: str, schema: dict) -> dict:
 
 
 async def agent(config, context, services):
-    resolved = context.materialize(config)
+    if "skill" in config:
+        skill_id = selected_skill(config, "agent")
+        resolved = {key: context.materialize(item) for key, item in config.items() if key != "skill"}
+        resolved["skill"] = skill_id
+    else:
+        resolved = context.materialize(config)
     task = text(resolved["prompt"] if "prompt" in resolved else input_value(context)).strip()
     if not task:
         raise invalid("Agent 任务提示词不能为空。")

@@ -21,6 +21,7 @@ from .resources import Resources
 from .workflows.api import workflow_router
 from .workflows.engine import WorkflowEngine
 from .workflows.services import WorkflowServices
+from .workflows.skills import workbench_root
 from .workflows.store import WorkflowStore
 
 
@@ -44,7 +45,7 @@ def create_app(state_dir: Path | None = None) -> FastAPI:
             root, _, _ = projects.locate(project_id)
         return Resources(Repository(root))
 
-    workflows = WorkflowEngine(WorkflowStore(directory), WorkflowServices(resources, agents))
+    workflows = WorkflowEngine(WorkflowStore(directory), WorkflowServices(resources, agents, skill_root=workbench_root()))
 
     @asynccontextmanager
     async def lifespan(_app):
