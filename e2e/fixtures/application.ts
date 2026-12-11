@@ -74,8 +74,9 @@ interface Application {
   restart(): Promise<void>;
 }
 
-export const test = base.extend<{ app: Application }>({
-  app: async ({}, use, testInfo) => {
+export const test = base.extend<{ app: Application; scriptedWorkflow: boolean }>({
+  scriptedWorkflow: [false, { option: true }],
+  app: async ({ scriptedWorkflow }, use, testInfo) => {
     const root = await mkdtemp(join(await realpath(tmpdir()), 'novel-workbench-e2e-'));
     const workbenchRoot = join(root, 'novel_workbench');
     const services: Service[] = [];
@@ -85,7 +86,8 @@ export const test = base.extend<{ app: Application }>({
     let webPort = '0';
 
     async function start() {
-      api = spawnService('FastAPI', python, ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', apiPort], backend,
+      const entry = scriptedWorkflow ? ['--app-dir', 'tests', '--factory', 'workflow_fixtures:scripted_asgi_app'] : ['app.main:app'];
+      api = spawnService('FastAPI', python, ['-m', 'uvicorn', ...entry, '--host', '127.0.0.1', '--port', apiPort], backend,
         { NOVEL_WORKBENCH_ROOT: workbenchRoot, NOVEL_WORKBENCH_STATE_DIR: join(root, 'app-state'), PYTHONDONTWRITEBYTECODE: '1', PYTHONIOENCODING: 'utf-8' },
         /Uvicorn running on (http:\/\/127\.0\.0\.1:\d+)/);
       services.push(api);

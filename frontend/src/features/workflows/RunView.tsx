@@ -65,6 +65,7 @@ function ReviewPane({ run, node, attempt, review, project, resources, session, b
   useEffect(() => { draftState(key, busy ? 'saving' : dirty ? 'dirty' : undefined) }, [busy, dirty, draftState, key])
   useEffect(() => () => draftState(key), [draftState, key])
   const allowed = review.actions ?? Object.keys(decisions)
+  const revisionTarget = run.snapshot.nodes.find(item => item.id === review.revision_node)
   const canRevise = !!review.revision_node && (review.revision_count ?? 0) < (review.max_revisions ?? 3)
   async function decide(decision: Decision) {
     setError('')
@@ -94,7 +95,7 @@ function ReviewPane({ run, node, attempt, review, project, resources, session, b
     </div>
     <details><summary>工作流输入与节点原始输入</summary><pre>{text({ workflow: run.inputs, node: attempt?.inputs })}</pre></details>
     <label className="wf-field">作者意见<textarea rows={3} disabled={busy} value={feedback} onChange={event => setFeedback(event.target.value)} /></label>
-    {review.revision_node && <p className="muted">已退回 {review.revision_count ?? 0} / {review.max_revisions ?? 3} 次</p>}
+    {revisionTarget && <p className="muted">退回将重跑「{revisionTarget.name}」 · 已退回 {review.revision_count ?? 0} / {review.max_revisions ?? 3} 次</p>}
     {error && <p className="error-text" role="alert">{error}</p>}
     <div className="wf-actions">{(Object.entries(decisions) as [Decision, string][]).filter(([decision]) => decision === 'cancel' || allowed.includes(decision)).map(([decision, label]) =>
       <button key={decision} type="button" className={decision === 'approve' || decision === 'edit' ? 'primary-button' : undefined}
@@ -110,6 +111,7 @@ export function RunView({ id, project, resources, registry, dark, visible, draft
   const ask = usePrompt()
   const [inspectNode, setInspectNode] = useState<string>()
   const [attemptId, setAttemptId] = useState<string>()
+  const [revisionFocus, setRevisionFocus] = useState<{ id: string }>()
   const [show, setShow] = useState<'review' | 'graph'>('review')
   const [showAgent, setShowAgent] = useState(false)
   const [error, setError] = useState('')
@@ -143,20 +145,34 @@ export function RunView({ id, project, resources, registry, dark, visible, draft
   useEffect(() => { if (run?.finished_at && visible) void events.refetch() }, [run?.finished_at, visible, events.refetch])
   const artifacts = useQuery({ queryKey: [...key, 'run-artifacts', id], queryFn: ({ signal }) => workflows.artifacts(project.id, { execution_id: id, limit: 500 }, signal),
     enabled: visible && !!run?.artifacts.length, refetchInterval: visible && running ? 2500 : false })
-  const control = useMutation({ mutationFn: (command: Control) => workflows.control(project.id, id, command), onMutate: () => setError(''), onSuccess: next => {
+  const control = useMutation({ mutationFn: (command: Control) => workflows.control(project.id, id, command), onMutate: ({ action, payload }) => {
+    setError('')
+    if (action === 'review' && payload.decision === 'revise' && typeof payload.node_id === 'string') {
+      return run?.nodes[payload.node_id]?.review?.revision_node ?? undefined
+    }
+  }, onSuccess: (next, command, revisionTarget) => {
     client.setQueryData([...key, 'run', id], next)
     void client.invalidateQueries({ queryKey: [...key, 'runs'] })
     void client.invalidateQueries({ queryKey: [...key, 'events', id] })
     void client.invalidateQueries({ queryKey: [...key, 'artifacts'] })
     void client.invalidateQueries({ queryKey: [...key, 'run-artifacts', id] })
-    if (next.status !== 'waiting_review') setShow('review')
+    if (command.action === 'review') setRevisionFocus(revisionTarget ? { id: revisionTarget } : undefined)
+    if (revisionTarget) {
+      setInspectNode(undefined)
+      setAttemptId(undefined)
+      setShowAgent(false)
+    }
+    if (revisionTarget || next.status !== 'waiting_review') setShow('review')
   }, onError: failure => { setError(explain(failure)); void query.refetch() } })
   const fail = (failure: unknown) => setError(explain(failure))
   if (!run) return query.isError ? <p className="workspace-error" role="alert">{explain(query.error)} <button type="button" onClick={() => void query.refetch()}>重试</button></p> : <p className="wf-pad" role="status">正在读取运行快照…</p>
   const reviewing = readOnly ? undefined : Object.entries(run.nodes).find(([, node]) => node.status === 'waiting_review')
   const active = Object.entries(run.nodes).find(([, node]) => ['running', 'waiting_review', 'waiting_approval', 'ready', 'failed', 'interrupted'].includes(node.status))
   const lastCompleted = Object.entries(run.nodes).filter(([, state]) => state.status === 'completed').at(-1)?.[0]
-  const node = run.snapshot.nodes.find(item => item.id === (inspectNode ?? active?.[0] ?? lastCompleted))
+  const returning = revisionFocus && !reviewing && ['pending', 'ready', 'running', 'waiting_approval', 'failed', 'interrupted']
+    .includes(run.nodes[revisionFocus.id]?.status) ? revisionFocus : undefined
+  const currentNode = returning?.id ?? active?.[0]
+  const node = run.snapshot.nodes.find(item => item.id === (inspectNode ?? currentNode ?? lastCompleted))
   const state = node && run.nodes[node.id]
   const attempt = state?.attempts.find(item => item.id === attemptId) ?? state?.attempts.at(-1)
   const nodeEvents = events.data?.filter(event => event.data?.node_id === node?.id && (!attempt?.id || !event.data?.attempt_id || event.data.attempt_id === attempt.id)) ?? []
@@ -187,7 +203,7 @@ export function RunView({ id, project, resources, registry, dark, visible, draft
         }}><RotateCcw size={14} /> 重试节点</button>}
         </>}
       </div></header>
-    <div className="wf-toolbar wf-actions"><span>当前：{run.snapshot.nodes.find(item => item.id === active?.[0])?.name ?? '—'}</span>
+    <div className="wf-toolbar wf-actions"><span>当前：{run.snapshot.nodes.find(item => item.id === currentNode)?.name ?? '—'}</span>
       {Object.entries(counts).map(([status, count]) => <small key={status} className="muted">{statusLabel(status)} {count}</small>)}
       {reviewConfig && <><button type="button" aria-pressed={show === 'review'} onClick={() => setShow('review')}>作者审阅</button><button type="button" aria-pressed={show === 'graph'} onClick={() => setShow('graph')}>运行画布</button></>}
     </div>
@@ -196,7 +212,9 @@ export function RunView({ id, project, resources, registry, dark, visible, draft
       review={reviewConfig} project={project} resources={resources} visible={visible && show === 'review'} session={upstreamSession} busy={control.isPending} draftState={draftState}
       submit={command => control.mutate(command)} openResource={openResource} openSession={openSession} failed={fail} /></div>}
     {visible && (!reviewConfig || show === 'graph') && <div className="wf-graph-layout">
-      <Graph definition={run.snapshot} registry={registry} dark={dark} run={run} selectedNode={node?.id} inspect={id => { setInspectNode(id); setAttemptId(undefined); setShowAgent(false) }} />
+      <Graph definition={run.snapshot} registry={registry} dark={dark} run={run}
+        focus={returning} selectedNode={node?.id}
+        inspect={id => { setRevisionFocus(undefined); setInspectNode(id); setAttemptId(undefined); setShowAgent(false) }} />
       <aside className="wf-inspector wf-stack" aria-label="运行详情">
         {node && state && <><h2>{node.name}</h2><Badge status={state.status} />
           {state.status === 'waiting_approval' && <p className="muted">CLI 文件或命令权限需在 Agent 会话中审批，不是作者审阅。</p>}

@@ -78,20 +78,25 @@ def chapter_creation(project: str) -> Definition:
         read("outline", "读取章节细纲", "chapter_outline", chapter=chapter),
         read("preceding", "读取前三章", "previous_chapters", chapter=chapter, count=3),
         read("original", "读取当前正文", "chapter", chapter=chapter),
+        selected("characters", "读取相关人物", "characters"),
+        selected("world", "读取相关设定", "settings"),
     )
     start.config["refresh_resources"] = True
     context = {
         "总纲": read_ref("book", "content"), "分卷正文": read_ref("chapter_volume", "content"),
         "分卷大纲": read_ref("volume", "content"), "章节细纲": read_ref("outline", "content"),
         "前文": read_ref("preceding", "content"), "当前正文": read_ref("original", "content"),
+        "相关人物": read_ref("characters", "content"), "相关设定": read_ref("world", "content"),
     }
     return flow(project, "chapter-writing", "章节创作", "逐级确认剧情分析、创作方案、章节正文和一致性审查后保存正文草稿。", "正文", [
         field("chapter", "目标章节", "chapter"),
         field("requirements", "创作要求", optional=True, default="遵循大纲与前文，完成目标章节。"),
         field("word_count", "预计字数", "number", optional=True, default=2500),
+        field("characters", "相关人物", "character", optional=True, multiple=True),
+        field("settings", "相关设定", "worldbuilding", optional=True, multiple=True),
     ],
         start,
-        agent("analyze", "分析剧情目标与约束", "分析本章必须达成的剧情目标、转折、承接关系和不得违反的约束。人物与设定以小说资料为准，无需作者另选。", {
+        agent("analyze", "分析剧情目标与约束", "分析本章必须达成的剧情目标、转折、承接关系和不得违反的约束。", {
             **context, "要求": arg("requirements"),
         }),
         review("analyze_review", "审阅剧情分析", "analyze", resources=read_ref("outline", "resources")),

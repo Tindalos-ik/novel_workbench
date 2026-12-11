@@ -100,7 +100,7 @@ def test_workflow_reads_project_structure_and_resource_ids(client, book):
         "chapter-writing": (
             dict(chapter=c),
             dict(book=[book_outline], volume=[current_volume_outline], chapter_volume=[current], outline=[current_outline],
-                 preceding=[previous_chapter], original=[chapter])),
+                 preceding=[previous_chapter], original=[chapter], characters=[], world=[])),
         "chapter-outline": (
             dict(chapter=c, volume=v, requirements="梳理转折", characters=[p], settings=[w]),
             dict(book=[book_outline], volume=[current_volume_outline], neighbors=[previous_outline, next_outline],
@@ -253,6 +253,7 @@ def test_pending_legacy_snapshots_keep_implicit_volume_priority(tmp_path):
         api = WorkflowAPI(client, project)
         for run in pending:
             completed = api.wait(run["id"], "completed")
+            assert completed["snapshot"] == run["snapshot"]
             results = completed["nodes"]["start"]["output"]["resources"]
             assert {key: [doc["id"] for doc in result["resources"]] for key, result in results.items()} == {
                 "outline": [outlines[selected["id"]]["id"]],

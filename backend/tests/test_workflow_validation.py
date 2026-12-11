@@ -158,6 +158,53 @@ def test_start_validates_ordered_resource_config(workflows, resources):
     assert_invalid(api, graph, "config", node_id="start")
 
 
+@pytest.mark.parametrize(("opt_in", "chapter_input"), [
+    (True, None),
+    (True, input_field("target", "chapter")),
+    (True, input_field("chapter", "resource")),
+    (True, input_field("chapter", "chapter", multiple=True)),
+    (True, input_field("chapter", "chapter", required=False)),
+    (None, input_field("chapter", "chapter")),
+    (False, input_field("chapter", "chapter")),
+    (1, input_field("chapter", "chapter")),
+], ids=["undeclared", "other-id", "wrong-type", "multiple", "optional", "legacy", "disabled", "not-boolean"])
+def test_start_rejects_omitted_targets_without_automatic_chapter_scope(workflows, opt_in, chapter_input):
+    api, _ = workflows
+    graph = definition(inputs=[] if chapter_input is None else [chapter_input])
+    config = graph["nodes"][0]["config"]
+    if opt_in is not None:
+        config["refresh_resources"] = opt_in
+    config["resources"] = [
+        dict(id="body", name="读取正文", selector="chapter"),
+        dict(id="outline", name="读取分卷大纲", selector="volume_outline"),
+    ]
+    report = api.call("POST", "/validate", graph)
+    assert not report["valid"]
+    assert {item["message"] for item in report["errors"] if item["code"] == "config"} == {
+        "资源读取「读取正文」：此资源选择方式需要目标章节。",
+        "资源读取「读取分卷大纲」：此资源选择方式需要目标分卷或章节。",
+    }
+    saved = api.create(graph)
+    assert api.call("POST", f"/{saved['id']}/runs", {"inputs": {}}, status=422)["errors"] == report["errors"]
+
+
+def test_automatic_chapter_scope_does_not_fill_other_selectors(workflows):
+    api, _ = workflows
+    graph = definition(inputs=[input_field("chapter", "chapter")])
+    graph["nodes"][0]["config"].update(refresh_resources=True, resources=[
+        dict(id="manual", name="指定文档", selector="selected"),
+        dict(id="neighbors", name="相邻细纲", selector="adjacent_outlines"),
+        dict(id="prior", name="前一卷", selector="previous_volume"),
+    ])
+    report = api.call("POST", "/validate", graph)
+    assert not report["valid"]
+    assert {item["message"] for item in report["errors"] if item["code"] == "config"} == {
+        "资源读取「指定文档」：读取指定资源时需要资源引用。",
+        "资源读取「相邻细纲」：此资源选择方式需要目标章节。",
+        "资源读取「前一卷」：此资源选择方式需要目标分卷或章节。",
+    }
+
+
 @pytest.mark.parametrize("path", ["missing.content", "outline.body", "outline.content.0", "outline.resources.title"])
 def test_start_rejects_unknown_resource_output_paths(workflows, path):
     api, _ = workflows

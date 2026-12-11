@@ -45,6 +45,21 @@ def resource_read_config(entry: dict) -> dict:
     return {key: value for key, value in entry.items() if key not in ("id", "name")}
 
 
+def chapter_read_entry(entry: dict) -> dict:
+    """Effective binding for the six automatic reads in a chapter-writing Start."""
+    selector = entry.get("selector")
+    if selector not in ("total_outline", "volume_outline", "chapter_volume", "chapter_outline",
+                        "previous_chapters", "chapter"):
+        return entry
+    config = {key: value for key, value in entry.items() if key not in ("chapter", "volume")}
+    if selector != "total_outline":
+        config["chapter"] = "{{inputs.chapter}}"
+    if selector == "volume_outline":
+        # A copied graph may also declare inputs.volume. Use the chapter's current parent instead.
+        config["volume"] = None
+    return config
+
+
 def draft_revision_prompt(config: dict, node_id: str | None) -> str | None:
     prompt = config.get("revision_prompt")
     if (node_id is not None and config.get("session") == "shared" and config.get("session_key") == f"draft:{node_id}"

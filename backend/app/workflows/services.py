@@ -17,7 +17,9 @@ from ..files import version
 from ..models import Collection as C
 from ..models import Document, Identifier, ResourceCreate, ResourcePatch
 from ..resources import Resources
-from .context import RESOURCE_SELECTORS, ExecutionContext, draft_revision_prompt, references, resource_read_config, text
+from .context import (
+    RESOURCE_SELECTORS, ExecutionContext, chapter_read_entry, draft_revision_prompt, references, resource_read_config, text,
+)
 from .skills import read_skill, require_skill
 
 
@@ -243,10 +245,11 @@ class WorkflowServices:
         if not entries:
             return {}
         resources = self._resources(context.project_id)
+        automatic = context.execution_metadata.get("automatic_chapter_resources")
         results = {}
         for entry in entries:
             try:
-                config = context.materialize(resource_read_config(entry))
+                config = context.materialize(resource_read_config(chapter_read_entry(entry) if automatic else entry))
                 results[entry["id"]] = self._read_resources(resources, config, context.inputs)
             except WorkbenchError as exc:
                 raise WorkbenchError(exc.status, f'资源读取「{entry["name"]}」：{exc.detail}') from exc
@@ -315,10 +318,11 @@ class WorkflowServices:
 
     def validate_node(self, node, definition) -> list[dict]:
         if node.type == "start":
+            automatic = definition.uses_automatic_chapter_resources(node.config)
             issues = []
             for entry in node.config.get("resources", ()):
                 try:
-                    self._validate_resource(entry, definition.project_id)
+                    self._validate_resource(chapter_read_entry(entry) if automatic else entry, definition.project_id)
                 except WorkbenchError as exc:
                     issues.append(dict(code="resource_config", message=f'资源读取「{entry["name"]}」：{exc.detail}',
                                        node_id=node.id))

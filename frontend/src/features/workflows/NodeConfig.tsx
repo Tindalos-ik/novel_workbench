@@ -15,6 +15,10 @@ import { bindDocumentInput, isDocumentInput, newId, nodeInfo, refList, startInpu
 const selectors = { selected: '指定文档', total_outline: '总纲', chapter: '目标章节', chapter_outline: '目标章节细纲', chapter_volume: '目标章节所属分卷',
   volume_outline: '分卷大纲', previous_chapters: '前若干章节', adjacent_outlines: '相邻章节细纲', previous_volume: '前一分卷' }
 const { selected: _selected, ...automaticSelectors } = selectors
+const automaticReadSources: Partial<Record<keyof typeof selectors, string>> = {
+  total_outline: '根据当前项目', chapter: '根据目标章节', chapter_outline: '根据目标章节',
+  chapter_volume: '根据目标章节', volume_outline: '根据目标章节', previous_chapters: '根据目标章节',
+}
 const comparisons = { eq: '等于', ne: '不等于', gt: '大于', lt: '小于', gte: '大于等于', lte: '小于等于', contains: '包含', not_contains: '不包含', empty: '为空', not_empty: '不为空', true: '为真', false: '为假' }
 const unary: Record<string, true> = { empty: true, not_empty: true, true: true, false: true }
 const formats = { markdown: 'Markdown', text: '纯文本', json: '结构化 JSON' }
@@ -67,8 +71,8 @@ function RefExpression({ definition, node, value, change, label, resources, coll
       collection={collection} label={label} value={value} change={change} multiple={multiple} />}
   </div>
 }
-function DocumentReadSettings({ definition, node, value, resources, change }: {
-  definition: Definition; node: string; value: JsonMap; resources: Resources; change: (config: JsonMap) => void
+function DocumentReadSettings({ definition, node, value, resources, automatic, change }: {
+  definition: Definition; node: string; value: JsonMap; resources: Resources; automatic: boolean; change: (config: JsonMap) => void
 }) {
   const selector = text(value.selector ?? 'selected')
   const byVolume = selector === 'volume_outline' || selector === 'previous_volume'
@@ -82,18 +86,20 @@ function DocumentReadSettings({ definition, node, value, resources, change }: {
   const refs = (key: string, label: string, collection?: Collection) => <RefExpression key={key} definition={definition} node={node} resources={resources}
     collection={collection} multiple={key === 'reference'} label={label} value={value[key]} change={entry => set(key, entry)} />
   return <>
-    <Select label="读取方式" value={selector} options={selectors} change={entry => {
-      const next: JsonMap = { ...value, selector: entry }
-      if (entry !== 'selected') delete next.reference
-      if (entry === 'selected' || entry === 'total_outline') delete next.chapter
-      if (entry !== 'volume_outline' && entry !== 'previous_volume') delete next.volume
-      if (entry !== 'previous_chapters' && entry !== 'adjacent_outlines' && entry !== 'previous_volume') delete next.count
-      if (entry === 'previous_volume' && typeof next.count === 'number' && next.count > 3) next.count = 3
-      change(next)
-    }} />
-    {selector === 'selected' && refs('reference', '要读取的文档')}
-    {selector !== 'selected' && selector !== 'total_outline' && refs('chapter', '目标章节', 'chapters')}
-    {byVolume && refs('volume', '目标分卷（可代替目标章节）', 'volumes')}
+    {!automatic && <>
+      <Select label="读取方式" value={selector} options={selectors} change={entry => {
+        const next: JsonMap = { ...value, selector: entry }
+        if (entry !== 'selected') delete next.reference
+        if (entry === 'selected' || entry === 'total_outline') delete next.chapter
+        if (entry !== 'volume_outline' && entry !== 'previous_volume') delete next.volume
+        if (entry !== 'previous_chapters' && entry !== 'adjacent_outlines' && entry !== 'previous_volume') delete next.count
+        if (entry === 'previous_volume' && typeof next.count === 'number' && next.count > 3) next.count = 3
+        change(next)
+      }} />
+      {selector === 'selected' && refs('reference', '要读取的文档')}
+      {selector !== 'selected' && selector !== 'total_outline' && refs('chapter', '目标章节', 'chapters')}
+      {byVolume && refs('volume', '目标分卷（可代替目标章节）', 'volumes')}
+    </>}
     {hasCount && <NumberField label="章节数量" min={1} max={selector === 'previous_volume' ? 3 : 50} value={value.count} change={entry => set('count', entry)} />}
     <label className="wf-check"><input type="checkbox" checked={value.summary === true} onChange={event => set('summary', event.target.checked)} /> 仅读取已有摘要</label>
   </>
@@ -105,6 +111,8 @@ function StartInputs({ definition, node, resources, change }: {
   const [adding, setAdding] = useState<'types' | 'document' | 'automatic'>()
   const [editing, setEditing] = useState<string>()
   const { inputs, project_id: project } = definition
+  const automaticChapterReads = node.config.refresh_resources === true &&
+    inputs.some(field => field.id === 'chapter' && field.type === 'chapter' && field.required && !field.multiple)
   const reads = startResources(node.config.resources)
   const rows = startInputRows(inputs, node.config.resources)
   const names = new Set(rows.map(row => row.kind === 'field' ? row.field.label : row.read.name))
@@ -164,6 +172,8 @@ function StartInputs({ definition, node, resources, change }: {
         const document = isDocumentInput(field.type)
         return <fieldset key={field.id} className="wf-group wf-stack"><legend>{name}</legend>
           <small className="muted">{document ? '文档 · 运行时选择' : inputLabels[field.type]}{field.required ? ' · 必填' : ''}</small>
+          {automaticChapterReads && row.reads.some(read => read.selector === 'chapter') &&
+            <small className="muted">正文 · 自动读取 / 根据目标章节</small>}
           {document && caption(field.default, name)}
           <div><button type="button" aria-label={`移除 ${name}`} onClick={() => change(inputs.filter(item => item !== field),
             reads.filter(read => !row.reads.includes(read)))}><X size={14} /> 移除</button></div>
@@ -177,13 +187,16 @@ function StartInputs({ definition, node, resources, change }: {
       }
       const { read } = row, name = read.name || '文档'
       const selector = (read.selector ?? 'selected') as keyof typeof selectors
+      const automaticSource = automaticChapterReads ? automaticReadSources[selector] : undefined
       return <fieldset key={read.id} className="wf-group wf-stack"><legend>{name}</legend>
         <small className="muted">文档 · {selector === 'selected' ? '固定文档' : selectors[selector]}</small>
+        {automaticSource && <small className="muted">自动读取 / {automaticSource}</small>}
         {selector === 'selected' && caption(read.reference, name)}
         <div><button type="button" aria-label={`移除 ${name}`} onClick={() => change(inputs, reads.filter(item => item !== read))}><X size={14} /> 移除</button></div>
         <details className="wf-stack" open={editing === read.id || undefined}><summary>编辑输入</summary>
           <label className="wf-field">显示名称<input value={read.name} onChange={event => updateRead(read, { ...read, name: event.target.value })} /></label>
-          <DocumentReadSettings definition={definition} node={node.id} resources={resources} value={read} change={config => updateRead(read, config)} />
+          <DocumentReadSettings definition={definition} node={node.id} resources={resources} value={read}
+            automatic={!!automaticSource} change={config => updateRead(read, config)} />
         </details>
       </fieldset>
     })}

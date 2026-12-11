@@ -284,6 +284,15 @@ def test_copied_chapter_preset_passes_reviewed_material_and_saves_only_reviewed_
     def outline(scope, body, target=None):
         return book.create("outlines", "outline", body=body, meta={"scope": scope, "target_id": target})
 
+    characters = [
+        book.create("characters", "character", "掌舵人", body="掌舵人拒绝在夜里出航。"),
+        book.create("characters", "character", "瞭望手", body="瞭望手认得向导的旗号。"),
+    ]
+    settings = [
+        book.create("worldbuilding", "worldbuilding", "港规", body="退潮后封锁栈桥。"),
+        book.create("worldbuilding", "worldbuilding", "地理", body="北岸没有避风港。"),
+    ]
+    include_extras = decision == "edit"
     resources = {
         "book": [outline("book", "总纲：寻找失踪的向导。")],
         "volume": [outline("volume", "卷纲：抵达雾港。", volume["id"])],
@@ -291,13 +300,19 @@ def test_copied_chapter_preset_passes_reviewed_material_and_saves_only_reviewed_
         "outline": [outline("chapter", "细纲：夜里穿过栈桥。", chapter["id"])],
         "preceding": preceding,
         "original": [chapter],
+        "characters": characters if include_extras else [],
+        "world": settings if include_extras else [],
     }
     preset = next(item for item in api.call("GET", "/templates") if item["id"] == "chapter-writing")
     graph = api.create({**preset, "name": "作者复制的章节创作"})
     missing = api.request("POST", f"/{graph['id']}/runs", {"inputs": {}})
     assert missing.status_code == 422 and "目标章节" in missing.json()["detail"]
     requirements = "长篇要求：章节末尾不揭穿向导。\n" * 35
-    inputs = {"requirements": requirements} if decision == "edit" else {}
+    inputs = {
+        "requirements": requirements,
+        "characters": [ref("characters", item) for item in characters],
+        "settings": [ref("worldbuilding", item) for item in settings],
+    } if include_extras else {}
     run_id = api.start(graph, chapter=target, **inputs)
     waiting = api.wait(run_id, "waiting_review")
     bundle = waiting["nodes"]["start"]["output"]["resources"]
@@ -320,6 +335,8 @@ def test_copied_chapter_preset_passes_reviewed_material_and_saves_only_reviewed_
             assert requirements.strip() in prompt
         assert all(body in prompt for body in resource_bodies)
         assert old["body"] not in prompt
+        if not include_extras:
+            assert all(item["body"].strip() not in prompt for item in [*characters, *settings])
         assert all(content in prompt for content in accepted.values())
         assert all(content not in prompt for content in replaced)
         assert first["native_id"] not in sessions

@@ -521,6 +521,63 @@ def test_existing_custom_review_preserves_original_full_prompt_and_session_polic
     assert len(sids) == len({item["native_id"] for item in provider.turns}) == (1 if shared else 3)
 
 
+@pytest.mark.parametrize("bindings", ["missing", "stale"])
+def test_copied_chapter_preset_validates_and_reads_automatic_targets(workbench, bindings):
+    api, book, provider = workbench
+    template, chapter, inputs = chapter_preset(api, book)
+    saved = api.create({**template, "name": "已有的章节创作副本"})
+    parent = book.get("volumes", {"id": chapter["parent_id"]})
+    stale_volume = book.create("volumes", "volume", "另一卷", body="不得自动读取其他卷正文。")
+    stale_chapter = book.create("chapters", "chapter", "另一章", parent_id=stale_volume["id"], body="不得自动读取另一章。")
+    previous = book.create("chapters", "chapter", "前一章", parent_id=parent["id"],
+                           order=chapter["order"] - 1, body="前一章的正文。")
+
+    def outline(scope, body, target=None):
+        return book.create("outlines", "outline", body=body, meta={"scope": scope, "target_id": target})
+
+    total = outline("book", "项目总纲")
+    chapter_outline = outline("chapter", "目标章节细纲", chapter["id"])
+    volume_outline = outline("volume", "当前归属分卷纲", parent["id"])
+    other_outline = outline("volume", "其他分卷纲", stale_volume["id"])
+
+    saved["inputs"].append(input_field("volume", "volume"))
+    start = next(item for item in saved["nodes"] if item["type"] == "start")
+    entries = start["config"]["resources"]
+    for entry in entries:
+        if entry["selector"] == "selected":
+            continue
+        entry.pop("chapter", None)
+        entry.pop("volume", None)
+        if bindings == "stale":
+            entry.update(chapter=ref("chapters", stale_chapter), volume=ref("volumes", stale_volume))
+    if bindings == "stale":
+        entries[0]["chapter"] = "{{inputs.removed_chapter}}"
+        entries[0]["volume"] = {"collection": "volumes", "id": "0" * 32}
+    entries.append(dict(id="manual", name="明确另选的资料", selector="selected",
+                        reference=ref("chapters", stale_chapter)))
+    saved = api.call("PUT", f"/{saved['id']}", saved)
+    assert api.call("POST", "/validate", saved) == {"valid": True, "errors": []}
+    assert api.call("POST", f"/{saved['id']}/runs", {"inputs": {"volume": ref("volumes", stale_volume)}},
+                    status=422)["detail"] == "工作流输入缺失或格式不正确：目标章节。"
+
+    run_id = api.start(saved, **inputs, volume=ref("volumes", stale_volume))
+    waiting = current_review(api, run_id, "analyze_review")
+    expected = dict(book=[total], volume=[volume_outline], chapter_volume=[parent], outline=[chapter_outline],
+                    preceding=[previous], original=[chapter], characters=[], world=[], manual=[stale_chapter])
+    bundle = waiting["nodes"]["start"]["output"]["resources"]
+    assert {key: [(row["id"], row["version"]) for row in item["resources"]] for key, item in bundle.items()} == {
+        key: [(doc["id"], doc["version"]) for doc in docs] for key, docs in expected.items()
+    }
+    assert waiting["snapshot"]["nodes"] == saved["nodes"]
+    assert volume_outline["body"] in provider.turns[-1]["text"] and chapter["body"] in provider.turns[-1]["text"]
+    assert other_outline["body"] not in provider.turns[-1]["text"] and stale_chapter["body"] not in provider.turns[-1]["text"]
+    approve(api, run_id, "analyze_review", "plan_review", "writer_review", "audit_review")
+    completed = api.wait(run_id, "completed")
+    assert artifact_for(api, run_id, "save")["effect"]["target"]["version"] == chapter["version"]
+    assert completed["nodes"]["start"] == waiting["nodes"]["start"]
+    assert api.call("GET", f"/{saved['id']}") == saved
+
+
 @pytest.mark.parametrize("concurrent_edit", [False, True], ids=["apply-once", "reject-after-review"])
 def test_chapter_refresh_follows_live_relationships_and_pins_reviewed_write(workbench, concurrent_edit):
     api, book, provider = workbench

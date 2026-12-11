@@ -49,6 +49,24 @@ async function choose(picker: Locator, title: string, category: string) {
   await expect(match).toBeDisabled();
 }
 
+async function expectAutomaticChapterReads(fields: Locator, reads: ResourceEntry[]) {
+  for (const id of ['book', 'volume', 'chapter_volume', 'outline', 'preceding']) {
+    const row = workflowInputRow(fields, reads.find(read => read.id === id)!.name);
+    await expect(row.getByText(`自动读取 / ${id === 'book' ? '根据当前项目' : '根据目标章节'}`, { exact: true })).toBeVisible();
+    await editInput(row);
+    await expect(text(row, '显示名称')).toBeVisible();
+    await expect(row.getByRole('checkbox', { name: '仅读取已有摘要' })).toBeVisible();
+    if (id === 'preceding') await expect(row.getByRole('spinbutton', { name: '章节数量' })).toHaveValue('3');
+    await expect(row.getByRole('combobox', { name: '读取方式', includeHidden: true })).toHaveCount(0);
+    await expect(row.getByRole('group', { name: /目标章节来源|目标分卷/, includeHidden: true })).toHaveCount(0);
+    await expect(row.getByRole('button', { name: /指定资源|选择资源|更换资源|变量引用/, includeHidden: true })).toHaveCount(0);
+  }
+  const chapter = workflowInputRow(fields, '目标章节');
+  await expect(chapter.getByText('文档 · 运行时选择 · 必填', { exact: true })).toBeVisible();
+  await expect(chapter.getByText('正文 · 自动读取 / 根据目标章节', { exact: true })).toBeVisible();
+  await expect(chapter.getByRole('combobox', { name: '读取方式', includeHidden: true })).toHaveCount(0);
+}
+
 async function completedRun(page: Page, request: APIRequestContext, definition: Definition, fill: (launch: Locator) => Promise<void>) {
   await button(workspace(page), '运行').click();
   const launch = dialog(page, `运行「${definition.name}」`);
@@ -113,7 +131,7 @@ test('八个模板的小说输入可编辑，摘要去重且 Agent 默认 agy', 
   await expect(list.getByRole('listitem')).toHaveCount(8);
   for (const template of templates) await expect(list.getByText(template.name, { exact: true })).toBeVisible();
   const inputCounts: Record<string, number> = {
-    'chapter-writing': 9, 'chapter-outline': 8, 'volume-outline': 8, worldbuilding: 3,
+    'chapter-writing': 10, 'chapter-outline': 8, 'volume-outline': 8, worldbuilding: 3,
     'character-design': 8, 'consistency-review': 5, 'foreshadowing-analysis': 5, 'prose-polishing': 4,
   };
   for (const preset of templates) {
@@ -130,6 +148,7 @@ test('八个模板的小说输入可编辑，摘要去重且 Agent 默认 agy', 
     const fields = inputFields(page);
     await expect(button(fields, '添加输入')).toHaveCount(1);
     await expect(fields.getByRole('button', { name: /^移除 / })).toHaveCount(inputCounts[preset.id]);
+    if (preset.id === 'chapter-writing') await expectAutomaticChapterReads(fields, start.config.resources!);
     const plain = preset.inputs.find(field => field.type === 'text' || field.type === 'long_text')!;
     const document = preset.inputs.find(field => ['chapter', 'volume', 'worldbuilding', 'character'].includes(field.type))!;
     const renamed = new Map<string, string>();
@@ -149,6 +168,73 @@ test('八个模板的小说输入可编辑，摘要去重且 Agent 默认 agy', 
       .toEqual(preset.nodes.filter(node => node.type === 'agent').map(() => 'agy'));
     if (preset !== templates.at(-1)) await showTemplates.click();
   }
+});
+
+test('章节创作自动读取：已有副本缺少绑定或残留旧目标也只按运行章节取材', async ({ page, request, app }) => {
+  await projectFor(page, app);
+  const api = workflowApi(request, page);
+  const template = (await api<Definition[]>('GET', '/templates')).find(item => item.id === 'chapter-writing')!;
+  const start = template.nodes.find(node => node.type === 'start')!;
+  const volume = await addNovelResource(request, page, 'volumes', { title: '目标卷', kind: 'volume', body: '当前分卷正文' });
+  const former = await addNovelResource(request, page, 'volumes', { title: '旧目标卷', kind: 'volume' });
+  const previous = await addNovelResource(request, page, 'chapters', { title: '前文', kind: 'chapter', parent_id: volume });
+  const chapter = await addNovelResource(request, page, 'chapters', { title: '指定运行章', kind: 'chapter', parent_id: volume });
+  const staleChapter = await addNovelResource(request, page, 'chapters', { title: '旧目标章', kind: 'chapter', parent_id: former });
+  const character = await addNovelResource(request, page, 'characters', { kind: 'character', title: '相关人物样本' });
+  const setting = await addNovelResource(request, page, 'worldbuilding', { kind: 'worldbuilding', title: '相关设定样本' });
+  async function outline(scope: string, title: string, target_id: string | null) {
+    return addNovelResource(request, page, 'outlines', { title, kind: 'outline', meta: { scope, target_id } });
+  }
+  const book = await outline('book', '唯一总纲', null);
+  const volumeOutline = await outline('volume', '目标卷大纲', volume);
+  const chapterOutline = await outline('chapter', '目标细纲', chapter);
+  await outline('chapter', '旧目标细纲', staleChapter);
+  const copyReads = start.config.resources!.map(read => {
+    if (read.id === 'volume') return { id: read.id, name: read.name, selector: read.selector };
+    if (read.id === 'outline') return { ...read, chapter: { collection: 'chapters', id: staleChapter } };
+    return read;
+  });
+  const fixed = { id: 'fixed', name: '自定义附加文档', selector: 'selected', reference: { collection: 'chapters', id: staleChapter } };
+  const readback = '{{nodes.start.output.resources}}';
+  const copy = await api<Definition>('POST', '', {
+    ...template, name: '已有章节创作副本',
+    nodes: [{ ...start, config: { ...start.config, resources: [...copyReads, fixed] } },
+      { id: 'end', type: 'end', name: '结束', position: { x: 250, y: 0 }, config: { summary: readback } }],
+    edges: [{ id: 'read-end', source: 'start', target: 'end' }], outputs: { readback },
+  }, 201);
+  await enterWorkflows(page);
+  await openDefinition(page, copy.name);
+  await card(page, 'start').click();
+  const fields = inputFields(page);
+  await expectAutomaticChapterReads(fields, copyReads);
+  const customRead = workflowInputRow(fields, fixed.name);
+  await editInput(customRead);
+  await expect(customRead.getByRole('combobox', { name: '读取方式' })).toHaveValue('selected');
+  await expect(button(customRead, '指定资源')).toBeVisible();
+
+  const run = await completedRun(page, request, copy, async launch => {
+    await button(launch, '开始运行').click();
+    await expect(launch.getByRole('alert')).toHaveText('请填写「目标章节」。');
+    const target = launch.getByRole('group', { name: '目标章节 *', exact: true });
+    await expect(launch.getByRole('button', { name: '选择资源', exact: true })).toHaveCount(3);
+    await button(target, '选择资源').click();
+    const picker = launch.getByRole('region', { name: '引用小说资源', exact: true });
+    await button(picker, '指定运行章 章节').click();
+    for (const [label, title, category] of [
+      ['相关人物', '相关人物样本', '人物'],
+      ['相关设定', '相关设定样本', '世界观'],
+    ]) {
+      const field = launch.getByRole('group', { name: label, exact: true });
+      await button(field, '选择资源').click();
+      await choose(picker, title, category);
+      await button(picker, '关闭资源搜索').click();
+    }
+  });
+  const { resources } = run.nodes.start.output as { resources: Record<string, { resources: { id: string }[] }> };
+  expect(Object.fromEntries(Object.entries(resources).map(([key, group]) => [key, group.resources.map(item => item.id)]))).toEqual({
+    book: [book], volume: [volumeOutline], chapter_volume: [volume], outline: [chapterOutline],
+    preceding: [previous], original: [chapter], characters: [character], world: [setting], fixed: [staleChapter],
+  });
 });
 
 test('唯一添加输入可混合文本和三种文档来源，重开执行与移除不改书', async ({ page, request, app }) => {

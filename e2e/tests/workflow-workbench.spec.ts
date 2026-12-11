@@ -273,3 +273,53 @@ test('在浏览器运行工作流、切换文档后审阅、显式应用产物�
   const completed = await api<{ status: string; inputs: object; result: { output: string } }>('GET', `/runs/${runId}`);
   expect(completed).toMatchObject({ status: 'completed', inputs: { note }, result: { output: edited } });
 });
+
+test.describe('章节创作退回', () => {
+  test.use({ scriptedWorkflow: true });
+
+  test('从正文审阅退回时定位到重做的 Agent，不停在之前浏览的节点', async ({ page, request, app }) => {
+    await chapterProject(page, app);
+    const api = workflowApi(request, page);
+    const project = new URL(page.url()).pathname.split('/')[2];
+    const preferences = await request.put(`${app.url}/api/v1/agents/preferences?scope=project`, {
+      headers: { 'X-Workbench-Agent': '1', 'X-Project-Id': project }, data: { defaultProvider: 'omp' },
+    });
+    expect(preferences.status()).toBe(200);
+    const template = (await api<{ id: string }[]>('GET', '/templates')).find(item => item.id === 'chapter-writing')!;
+    const name = '正文退回流程';
+    await api('POST', '', { ...template, name }, 201);
+
+    await workflowModule(page).click();
+    await page.getByRole('list', { name: '我的工作流' }).getByRole('button', { name: new RegExp(`^${name}\\s`) }).click();
+    await button(editor(page), '运行').click();
+    const launch = dialog(page, `运行「${name}」`);
+    await button(launch.getByRole('group', { name: '目标章节 *', exact: true }), '选择资源').click();
+    await button(launch.getByRole('region', { name: '引用小说资源' }), `${chapterTitle} 章节`).click();
+    await button(launch, '开始运行').click();
+    const run = runScreen(page);
+    const review = run.getByRole('region', { name: '作者审阅' });
+    for (const title of ['审阅剧情分析', '审阅创作方案']) {
+      await expect(heading(review, title)).toBeVisible();
+      await button(review, '确认并继续').click();
+    }
+    await expect(heading(review, '审阅章节正文')).toBeVisible();
+    await expect(review.getByText('退回将重跑「创作正文草稿」', { exact: false })).toBeVisible();
+    await button(run, '运行画布').click();
+    const canvas = run.getByLabel('运行快照画布');
+    const inspector = run.getByRole('complementary', { name: '运行详情' });
+    await canvas.locator('.react-flow__node[data-id="plan"]').click();
+    await expect(heading(inspector, '生成创作方案')).toBeVisible();
+    await button(run, '作者审阅').click();
+
+    const feedback = '改写章尾 [approval]';
+    await review.getByRole('textbox', { name: '作者意见' }).fill(feedback);
+    await button(review, '退回修改').click();
+    await expect(heading(inspector, '创作正文草稿')).toBeVisible();
+    await expect(canvas.locator('.react-flow__node[data-id="writer"]')).toHaveClass(/\bselected\b/);
+    await expect(inspector.getByText(`上次退回意见：${feedback}`, { exact: true })).toBeVisible();
+    await button(inspector, '查看原生权限请求').click();
+    await button(inspector, '允许').click();
+    await expect(heading(review, '审阅章节正文')).toBeVisible();
+    await expect(heading(review, '稳定草稿 4')).toBeVisible();
+  });
+});

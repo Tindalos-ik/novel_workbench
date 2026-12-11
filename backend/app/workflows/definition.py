@@ -8,7 +8,7 @@ from pydantic import Field, JsonValue, StringConstraints, model_validator
 
 from ..errors import WorkbenchError, invalid
 from ..models import Collection, Input, utcnow
-from .context import KEY, references, resource_read_config
+from .context import KEY, chapter_read_entry, references, resource_read_config
 from .skills import selected_skill
 
 Key = Annotated[str, StringConstraints(pattern=rf"^{KEY}$", max_length=100)]
@@ -92,6 +92,12 @@ class Definition(Input):
     version: Literal[1] = 1
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+
+    def uses_automatic_chapter_resources(self, start_config: dict) -> bool:
+        return start_config.get("refresh_resources") is True and any(
+            field.id == "chapter" and field.type == "chapter" and field.required and not field.multiple
+            for field in self.inputs
+        )
 
 
 def branch(edge: Edge) -> str | None:
@@ -216,6 +222,7 @@ def validate(definition: Definition) -> list[dict]:
             issue("input_default", f"默认值类型不匹配：{field.id}。")
 
     start_resource_ids: dict[str, set[str]] = {}
+    start_configs: dict[str, dict] = {}
     ports: dict[str, tuple[dict[str, Port], dict[str, Port]]] = {}
     for node in nodes.values():
         if node.id.startswith("__"):
@@ -224,7 +231,13 @@ def validate(definition: Definition) -> list[dict]:
         if spec is None:
             issue("node_type", f"未知节点类型：{node.type}。", node.id)
             continue
-        for message in spec.check(node.config):
+        config = node.config
+        if (node.type == "start" and isinstance(entries := config.get("resources"), list)
+                and definition.uses_automatic_chapter_resources(config)):
+            config = {**config, "resources": [chapter_read_entry(item) if isinstance(item, dict) else item
+                                             for item in entries]}
+            start_configs[node.id] = config
+        for message in spec.check(config):
             issue("config", message, node.id)
         if "skill" in node.config:
             try:
@@ -346,10 +359,10 @@ def validate(definition: Definition) -> list[dict]:
             if port.required and port.id not in incoming_ports[node.id]:
                 issue("required_port", f"缺少必要的输入端口连接：{port.id}。", node.id)
         upstream = closure(node.id, incoming) - {node.id}
-        config = node.config
+        config = start_configs.get(node.id, node.config)
         if "skill" in config:
             config = {key: value for key, value in config.items() if key != "skill"}
-        if node.id in start_resource_ids and isinstance(entries := node.config["resources"], list):
+        if node.id in start_resource_ids and isinstance(entries := config["resources"], list):
             check_references({key: value for key, value in config.items() if key != "resources"},
                              upstream, incoming_ports[node.id], node.id)
             for entry in entries:

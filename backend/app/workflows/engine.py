@@ -140,6 +140,8 @@ class Graph:
         self.refresh_start = next((node for node in definition.nodes
                                    if node.type == 'start' and 'resources' in node.config
                                    and node.config.get('refresh_resources') is True), None)
+        self.automatic_chapter_resources = (self.refresh_start is not None
+                                            and definition.uses_automatic_chapter_resources(self.refresh_start.config))
         self.incoming = defaultdict(list)
         self.outgoing = defaultdict(list)
         for edge in definition.edges:
@@ -396,6 +398,7 @@ class WorkflowEngine:
         notes = graph.review_feedback(node_id, run['nodes'], revision_reviews) if spec.type == 'agent' else ()
         context = self._context(run, node_id=node_id, node_name=spec.name, attempt_id=attempt_id,
                                 node_inputs=inputs, review_feedback=notes,
+                                automatic_chapter_resources=graph.automatic_chapter_resources,
                                 revision_feedback=feedback if not revision_reviews else None,
                                 revision_from=previous, revision_source=source, emit=emit)
         try:

@@ -170,6 +170,10 @@ def scripted_app(state, *, audit=None):
     return app, provider
 
 
+def scripted_asgi_app():
+    return scripted_app(None)[0]
+
+
 def _serve(state, audit, ready):
     class Server(uvicorn.Server):
         async def startup(self, sockets=None):
