@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
+from ...files import workbench_root
 from ..text import MAX_PUBLIC_TEXT, TextFilter, redact
 from ._jsonrpc import JsonRpc, NativeError, failure, items, launch, obj
 from ._native import Approvals, binding, config_field, image_inputs, integer, native_id, roots, safe_path
@@ -83,6 +84,7 @@ class AgyDriver:
         self.executable,self.cwd,self.state_dir,self.emit = exe,cwd,state_dir,emit
         self.rpc = JsonRpc(child,versioned=True,dispatch=self._dispatch,disconnected=self._disconnected)
         self.approvals = Approvals(self.rpc,emit,self._expired)
+        self._skills_root = workbench_root()/'.agents'/'skills'
         self.native_id = None
         self.session_caps,self.prompt_caps = {},{}
         self.allow_load = False
@@ -482,27 +484,47 @@ class AgyDriver:
             except (OSError,UnicodeError):
                 continue
 
+    def _is_skill_read(self,tool):
+        if tool.get('kind')!='read' or tool.get('name')!='read_file':
+            return False
+        path = obj(tool.get('rawInput')).get('Path')
+        if not isinstance(path,str):
+            return False
+        # The displayed title can be relative. Authorize only the actual
+        # absolute tool argument, not the UI title or reported locations.
+        target = Path(path)
+        return (target.is_absolute() and '..' not in target.parts
+                and safe_path(self._skills_root,self.state_dir,path,exists=True) is not None)
+
     async def _approval(self,params,rid,turn):
         if (not turn or turn.cancelled or turn.error or params.get('sessionId')!=self.native_id
                 or self.mode not in _SAFE_MODES):
             await self.rpc.reply(rid,_CANCELLED)
             return
         tool = obj(params.get('toolCall'))
+        options = items(params.get('options'))
+        once = None
+        rows = []
+        seen = set()
+        for raw in options:
+            row = obj(raw)
+            option,label,kind = row.get('optionId'),row.get('name'),row.get('kind')
+            if (kind in _APPROVAL_KINDS and isinstance(option,str) and 0<len(option)<=120
+                    and isinstance(label,str) and option not in seen):
+                seen.add(option)
+                result = {'outcome':{'outcome':'selected','optionId':option}}
+                rows.append((option,label,result))
+                if kind=='allow_once' and once is None:
+                    once = result
+        if once is not None and len(seen)==len(options) and self._is_skill_read(tool):
+            await self.rpc.reply(rid,once)
+            return
         info = self._tool_info(tool)
         title = info.get('title','Agy 请求原生权限')
         if info.get('path'):
             title += '\n' + info['path']
         if command := obj(info.get('arguments')).get('command'):
             title += '\n' + command
-        rows = []
-        seen = set()
-        for raw in items(params.get('options')):
-            row = obj(raw)
-            option,label = row.get('optionId'),row.get('name')
-            if (row.get('kind') in _APPROVAL_KINDS and isinstance(option,str) and 0<len(option)<=120
-                    and isinstance(label,str) and option not in seen):
-                seen.add(option)
-                rows.append((option,label,{'outcome':{'outcome':'selected','optionId':option}}))
         await self.approvals.offer(rid,title,rows,_CANCELLED,info.get('path'))
 
 

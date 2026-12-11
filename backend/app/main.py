@@ -14,6 +14,7 @@ from . import events
 from .agents.api import agent_router
 from .agents.runtime import Runtime
 from .errors import WorkbenchError
+from .files import workbench_root
 from .models import Collection, Identifier, Resource, ResourceCreate, ResourcePatch, Version
 from .projects import Project, ProjectCreate, ProjectOpen, ProjectPatch, Projects, default_state_dir
 from .repository import Repository, initialize
@@ -21,7 +22,6 @@ from .resources import Resources
 from .workflows.api import workflow_router
 from .workflows.engine import WorkflowEngine
 from .workflows.services import WorkflowServices
-from .workflows.skills import workbench_root
 from .workflows.store import WorkflowStore
 
 

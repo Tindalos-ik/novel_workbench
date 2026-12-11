@@ -104,6 +104,11 @@ for line in sys.stdin:
         if text=='explicit correction':
             assert pending is not None
             chunk(' correction'); prompt_reply(req['id']); continue
+        if text.startswith('permission probe '):
+            tool, options, choice = json.loads(text.removeprefix('permission probe '))
+            pending=('probe',req['id'],choice)
+            out(id=913,method='session/request_permission',params={'sessionId':sid,'toolCall':tool,'options':options})
+            continue
         assert 'selected text' in text and p['prompt'][1]['mimeType']=='image/png' and 'path' not in p['prompt'][1]
         pending=req['id']
         update('usage_update',used=9,size=103)
@@ -124,6 +129,9 @@ for line in sys.stdin:
     elif req.get('id')==912:
         assert req['result']['outcome']=={'outcome':'cancelled'}
         prompt_reply(pending[1],'cancelled'); pending=None
+    elif req.get('id')==913:
+        assert req['result']['outcome']=={'outcome':'selected','optionId':pending[2]}
+        prompt_reply(pending[1]); pending=None
     elif t=='session/cancel':
         assert p['sessionId']==sid and 'id' not in req
         if isinstance(pending,tuple): continue
@@ -210,6 +218,78 @@ def test_agy_native_approval_projection_resume_and_license(tmp_path, monkeypatch
         other=tmp_path/'other'; other.mkdir()
         with pytest.raises(NativeError,match='invalid_session'):
             await agy.PROVIDER.open(exe,other,state,sid,{},emit)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['skill-read', 'outside', 'linked', 'hard-linked', 'edit', 'execute',
+                                  'other-tool', 'always-only'])
+def test_agy_only_auto_approves_native_skill_file_read(tmp_path, monkeypatch, workbench_root, case):
+    root,state = tmp_path/'novel',tmp_path/'private'
+    root.mkdir(); state.mkdir()
+    skill = workbench_root/'.agents/skills/editorial/references'
+    skill.mkdir(parents=True)
+    target = skill/'flow-outline.md'
+    outside = workbench_root/'outside'
+    outside.mkdir()
+    other = outside/target.name
+    target.write_text('outline',encoding='utf8')
+    other.write_text('outside',encoding='utf8')
+    if case == 'outside':
+        target = other
+    elif case == 'linked':
+        link = skill/'linked'
+        if os.name=='nt':
+            import _winapi
+            _winapi.CreateJunction(str(outside),str(link))
+        else:
+            link.symlink_to(outside,target_is_directory=True)
+        target = link/target.name
+    elif case == 'hard-linked':
+        target = target.with_name('hardlink.md')
+        os.link(other,target)
+
+    script=tmp_path/'double.py'; script.write_text(_DOUBLE,encoding='utf8')
+    async def launch(exe, argv, *, cwd):
+        return await ChildProcess.start(exe,[str(script),str(tmp_path/'history')],cwd=cwd)
+    monkeypatch.setattr(agy,'launch',launch)
+
+    kind = case if case in ('edit','execute') else 'read'
+    tool = {'toolCallId':'probe','name':'other' if case=='other-tool' else 'read_file','kind':kind,
+            'status':'pending','title':'File ../flow-outline.md','rawInput':{'Path':str(target)},
+            'locations':[{'path':target.as_posix()}]}
+    options = [
+        {'optionId':'remember','kind':'allow_always','name':'Allow always'},
+        {'optionId':'deny','kind':'reject_once','name':'Deny'},
+    ]
+    if case != 'always-only':
+        options.append({'optionId':'once','kind':'allow_once','name':'Allow once'})
+
+    async def run():
+        approvals=asyncio.Queue()
+        async def emit(kind,data):
+            if kind=='approval.request':
+                approvals.put_nowait(data)
+
+        driver=await agy.PROVIDER.open(Path(sys.executable),root,state,None,{},emit)
+        try:
+            auto = case=='skill-read'
+            prompt = 'permission probe '+json.dumps([tool,options,'once' if auto else 'deny'])
+            async with asyncio.timeout(4):
+                task=asyncio.create_task(driver.send(prompt,[]))
+                try:
+                    if not auto:
+                        request=await approvals.get()
+                        await driver.approve(request['requestId'],'deny')
+                    await task
+                    assert approvals.empty()
+                finally:
+                    if not task.done():
+                        await driver.cancel()
+                        await asyncio.gather(task,return_exceptions=True)
+        finally:
+            await driver.close()
+        assert driver.rpc.child.returncode==0
 
     asyncio.run(run())
 
@@ -389,7 +469,7 @@ def test_agy_sends_workbench_skill_in_first_turn_revision_and_retry(skill_http_b
         assert '仅返回一个 JSON 对象' in prompt and '"draft": "string"' in prompt
         assert f'真实文件："{selected.resolve().as_posix()}"' in prompt
         assert '不会自动加载' in prompt and '无需重新读取' in prompt
-        assert '真实文件的父目录' in prompt and '读取或执行审批' in prompt and '如实说明' in prompt
+        assert '真实文件的父目录' in prompt and '如实说明' in prompt
         assert 'UNSELECTED_WORKBENCH' not in prompt and 'SAME_NAME_NOVEL' not in prompt and 'NOVEL_ONLY' not in prompt
         assert str(book.root) not in prompt and book.root.as_posix() not in prompt
     assert api.control(run_id, 'review', decision='approve').status_code == 200

@@ -12,6 +12,15 @@ from .errors import WorkbenchError, conflict, invalid
 PROJECT_FILE = "project.json"
 
 
+def workbench_root() -> Path:
+    if override := os.environ.get("NOVEL_WORKBENCH_ROOT"):
+        root = Path(override)
+        if not root.is_absolute():
+            raise ValueError("NOVEL_WORKBENCH_ROOT 必须是绝对路径。")
+        return root.resolve()
+    return Path(__file__).resolve().parents[2]
+
+
 def version(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 

@@ -1,4 +1,3 @@
-import os
 import re
 from pathlib import Path, PureWindowsPath
 
@@ -9,15 +8,6 @@ _SKILL_ID = re.compile(r"[^\W_][\w-]{0,99}")
 _SKILL_FILE = "SKILL.md"
 _MAX_SKILL_BYTES = 24_000
 _UNAVAILABLE = "所选工作台 Skill 已不存在或不可安全访问；请重新选择。"
-
-
-def workbench_root() -> Path:
-    if override := os.environ.get("NOVEL_WORKBENCH_ROOT"):
-        root = Path(override)
-        if not root.is_absolute():
-            raise ValueError("NOVEL_WORKBENCH_ROOT 必须是绝对路径。")
-        return root.resolve()
-    return Path(__file__).resolve().parents[3]
 
 
 def _valid_id(value) -> bool:

@@ -39,7 +39,7 @@ agy acp --sandbox --disable-telemetry
 | `session/update` → `config_option_update` / `current_mode_update` | 刷新本地配置选项与当前模式（若模式超出 `default`/`plan` 则中断并报错） |
 | `session/update` → `tool_call` / `tool_call_update` | 按 `toolCallId` 合并字段输出 `tool.start` / `tool.update` / `tool.end`；工具完成时，对 `read` 直接发 `file.change`，对 `diff` 内容核对磁盘文件与 `newText` 一致后发出 `file.change`（`create`/`edit`） |
 | `session/update` → `usage_update` | `context.update`（`used` / `size`）以及 `usage.update`（若含 `cost` 字段） |
-| 服务端请求 `session/request_permission` | 转为 `approval.request`（90 秒 TTL，选项限定 `allow_once`/`allow_always`/`reject_once`/`reject_always`），回传 `{outcome: {outcome: "selected", optionId}}` 或 `cancelled` |
+| 服务端请求 `session/request_permission` | 工作台 `.agents/skills/` 内可安全访问的普通文件，通过 AGY 原生 `read_file` 读取时自动选择 `allow_once`。其他操作仍按原流程转为 `approval.request`（90 秒 TTL），回传用户选择或 `cancelled`；不关闭沙箱或持久授权给 AGY。 |
 
 ## 动作实现
 
