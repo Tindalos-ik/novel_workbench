@@ -253,10 +253,10 @@ class WorkflowEngine:
         self.jobs.clear()
         self.store.close()
 
-    def enqueue(self, project_id, definition, inputs):
+    def enqueue(self, project_id, definition, inputs, *, role_snapshots=None):
         if self.closing:
             raise WorkbenchError(503, '工作流服务正在关闭。')
-        run = self.store.create_run(project_id, definition, inputs)
+        run = self.store.create_run(project_id, definition, inputs, role_snapshots=role_snapshots)
         self._schedule(run)
         return run
 
@@ -401,6 +401,7 @@ class WorkflowEngine:
                                 automatic_chapter_resources=graph.automatic_chapter_resources,
                                 revision_feedback=feedback if not revision_reviews else None,
                                 revision_from=previous, revision_source=source, emit=emit)
+        timeout = None if spec.type == 'review' else spec.strategy.timeout_seconds
         try:
             try:
                 if spec.type == 'output':
@@ -410,9 +411,15 @@ class WorkflowEngine:
                         context.execution_metadata['reviewed_resources'] = _reviewed_resources(graph, states, node_id)
                 elif graph.refresh_start is not None and spec.type in ('agent', 'review'):
                     await self._bind_resources(graph, spec, states, context, attempt)
+                if spec.type == 'agent' and 'roleId' in spec.config:
+                    frozen = run.get('roleSnapshots', {}).get(node_id)
+                    if frozen is None:
+                        raise WorkbenchError(409, '该角色节点缺少启动快照，未使用最新角色替代；请重新启动工作流。')
+                    snapshot = self.services.resolve_node_role(spec.config, context, frozen)
+                    attempt['roleSnapshot'] = context.execution_metadata['role_snapshot'] = snapshot
+                    timeout = snapshot['timeout']
             finally:
                 self._save(run, revision, 'node.running', node_id=node_id, attempt_id=attempt_id, node_status='running')
-            timeout = None if spec.type == 'review' else spec.strategy.timeout_seconds
             async with asyncio.timeout(timeout):
                 result = await execute(spec, context, self.services)
             artifact = result.artifact

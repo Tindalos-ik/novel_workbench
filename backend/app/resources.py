@@ -3,7 +3,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .domain import DEPENDENTS, normalize, references, validate_links
-from .errors import WorkbenchError, conflict
+from .errors import WorkbenchError, conflict, invalid
 from .files import checked, read_bytes, write_atomic
 from .markdown import count_words
 from .models import Collection as C
@@ -89,6 +89,11 @@ class Resources:
         changes = request.model_dump(exclude_unset=True, exclude={"version"})
         if not changes:
             return self._response(old)
+        if old.shared is not None and "order" in changes:
+            if changes.get("parent_id", old.document.parent_id) == old.document.parent_id:
+                raise invalid("共享语料格式不支持自定义顺序。")
+            # The library move form sends a sibling order even when the format cannot store it.
+            del changes["order"]
         document = self.plan_update(collection, old, changes)
         return self._response(self.repo.save(collection, document, previous=old))
 

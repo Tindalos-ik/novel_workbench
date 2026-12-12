@@ -9,6 +9,7 @@ import type { ResourceRef, Session } from '../agent/api'
 import { AgentChat } from '../agent/Chat'
 import type { Draft } from '../agent/Composer'
 import { AgentMarkdown } from '../agent/Markdown'
+import { RoleSnapshotView } from '../roles/RoleSnapshotView'
 import { workflowKey, workflows } from './api'
 import type { Artifact, Attempt, Control, Descriptor, Json, Review, Run, WorkflowEvent } from './api'
 import type { DraftState } from './Editor'
@@ -80,7 +81,7 @@ function ReviewPane({ run, node, attempt, review, project, resources, session, b
       ...(feedback.trim() && { feedback: feedback.trim() }), ...(decision === 'edit' && { content }) } })
   }
   return <section className="wf-review wf-stack" aria-label="作者审阅">
-    <header className="wf-heading"><div><small>作者审阅 · 非 Agent 原生权限审批</small><h2>{run.snapshot.nodes.find(item => item.id === node)?.name ?? '人工审阅'}</h2></div>
+    <header className="wf-heading"><div><small>作者审阅</small><h2>{run.snapshot.nodes.find(item => item.id === node)?.name ?? '人工审阅'}</h2></div>
       <div className="wf-actions"><button type="button" aria-pressed={compare} onClick={() => setCompare(!compare)}>原文与草稿对照</button>
         {allowed.includes('edit') && <button type="button" aria-pressed={edit} onClick={() => setEdit(!edit)}>{edit ? '预览草稿' : '编辑草稿'}</button>}
         {session && <button type="button" onClick={() => openSession(session)}><Bot size={14} /> 关联 Agent 会话</button>}</div></header>
@@ -177,6 +178,10 @@ export function RunView({ id, project, resources, registry, dark, visible, draft
   const attempt = state?.attempts.find(item => item.id === attemptId) ?? state?.attempts.at(-1)
   const nodeEvents = events.data?.filter(event => event.data?.node_id === node?.id && (!attempt?.id || !event.data?.attempt_id || event.data.attempt_id === attempt.id)) ?? []
   const metadata = attempt?.metadata
+  const role = attempt?.roleSnapshot ?? (node && run.roleSnapshots?.[node.id])
+  const delivery = nodeEvents.find(event => event.kind === 'agent.event' && event.data.kind === 'role.context')?.data.data
+  const transmitted = delivery && typeof delivery === 'object' && 'transmittedSkills' in delivery && Array.isArray(delivery.transmittedSkills)
+    ? delivery.transmittedSkills.filter((id): id is string => typeof id === 'string') : undefined
   const latestAgent = nodeEvents.filter(event => event.kind === 'agent.event' && typeof event.data.session_id === 'string').at(-1)
   const session = attempt?.session_id ?? (typeof metadata?.session_id === 'string' ? metadata.session_id : undefined) ?? (typeof latestAgent?.data?.session_id === 'string' ? latestAgent.data.session_id : undefined)
   const reviewConfig = reviewing?.[1].review
@@ -217,14 +222,19 @@ export function RunView({ id, project, resources, registry, dark, visible, draft
         inspect={id => { setRevisionFocus(undefined); setInspectNode(id); setAttemptId(undefined); setShowAgent(false) }} />
       <aside className="wf-inspector wf-stack" aria-label="运行详情">
         {node && state && <><h2>{node.name}</h2><Badge status={state.status} />
-          {state.status === 'waiting_approval' && <p className="muted">CLI 文件或命令权限需在 Agent 会话中审批，不是作者审阅。</p>}
+          {state.status === 'waiting_approval' && <p className="muted">文件或命令权限：在 Agent 会话中审批</p>}
           {!!state.attempts.length && <label className="wf-field">历史执行尝试<select value={attempt?.id ?? ''} onChange={event => { setAttemptId(event.target.value); setShowAgent(false) }}>
             {state.attempts.map((item, index) => <option key={item.id ?? index} value={item.id}>第 {index + 1} 次 · {statusLabel(item.status ?? '')}</option>)}</select></label>}
           {attempt && <small className="muted">{duration(attempt.started_at, attempt.finished_at, clock)}{metadata?.provider ? ` · ${providerName(text(metadata.provider))}` : ''}{metadata?.model ? ` · ${text(metadata.model)}` : ''}</small>}
+          {role && <details><summary>{attempt?.roleSnapshot ? '节点角色快照' : '启动角色快照'} · {role.role.name}</summary>
+            <RoleSnapshotView snapshot={role} />
+            {transmitted && transmitted.length > 0 && <p className="muted">本轮已传递的 Skills：{transmitted.join('、')}</p>}
+            <ResourceLinks refs={role.resources} resources={resources} open={openResource} />
+          </details>}
           {session && <div className="wf-actions"><button type="button" aria-expanded={showAgent} onClick={() => setShowAgent(!showAgent)}><Bot size={14} /> {state.status === 'waiting_approval' ? '查看原生权限请求' : '实时 Agent 轨迹'}</button>
             <button type="button" onClick={() => openSession(session)}>打开完整会话</button></div>}
           {showAgent && session && <LinkedAgent key={session} id={session} project={project} openResource={openResource} openSession={openSession} />}
-          <details open><summary>节点输出</summary><Content value={attempt ? attempt.output : state.output} markdown={node.type !== 'agent' || node.config.format !== 'text'} project={project} open={openResource} failed={fail} /></details>
+          <details open><summary>节点输出</summary><Content value={attempt ? attempt.output : state.output} markdown={node.type !== 'agent' || (role ? role.format : node.config.format) !== 'text'} project={project} open={openResource} failed={fail} /></details>
           {metadata?.usage != null && <details><summary>Token 使用与 Agent 元数据</summary><pre>{text(metadata)}</pre></details>}
           {metadata && metadata.usage == null && <details><summary>执行元数据</summary><pre>{text(metadata)}</pre></details>}
           {attempt?.error != null && <p className="error-text">{text(attempt.error)}</p>}

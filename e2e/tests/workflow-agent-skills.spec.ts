@@ -80,7 +80,7 @@ test('AGY 节点从工作台选择 Skill，保存、重开、取消、清空及�
   await expect(skill(page)).toHaveValue('');
   await expect(skill(page).getByRole('option')).toHaveText(['不指定']);
   await expect(inspector(page).getByText('工作台没有可选 Skill。', { exact: true })).toBeVisible();
-  await expect(skill(page)).toHaveAccessibleDescription(/所有小说共用 Skill。请在工作台根目录（novel_workbench）下放置/);
+  await expect(skill(page)).toHaveAccessibleDescription(/来源：工作台根目录的 .*（所有小说共用）/);
   await expect(inspector(page).getByText(placement, { exact: true })).toBeVisible();
   expect((await stored()).draft).not.toHaveProperty('skill');
 
@@ -91,7 +91,7 @@ test('AGY 节点从工作台选择 Skill，保存、重开、取消、清空及�
   await node(page, 'draft').click();
   await skill(page).selectOption('chapter-draft');
   await expect(skill(page)).toHaveValue('chapter-draft');
-  await expect(skill(page)).toHaveAccessibleDescription(/所有小说共用 Skill/);
+  await expect(skill(page)).toHaveAccessibleDescription(/（所有小说共用）/);
   await expect(inspector(page)).not.toContainText(project.path);
   await expect(inspector(page)).not.toContainText(app.workbenchRoot);
   await expect(canvas(page).locator('.react-flow__node')).toHaveCount(4);

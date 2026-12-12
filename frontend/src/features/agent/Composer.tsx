@@ -159,7 +159,7 @@ export function InstructionsEditor({ project, provider, close }: { project: stri
   return <Modal title={`${providerName(provider)} 项目指令`} close={() => {
     if (!draft) close()
     else void ask({ title: '丢弃未保存的指令草稿？', action: '丢弃并关闭', danger: true }).then(ok => { if (ok) close() })
-  }} busy={save.isPending} description="编辑当前项目的指令文件。">
+  }} busy={save.isPending}>
     <div className="dialog-form">
       {query.isPending && <p role="status">正在读取指令…</p>}
       {query.isError && <p className="error-text" role="alert">{explain(query.error)}</p>}

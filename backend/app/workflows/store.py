@@ -121,13 +121,36 @@ class WorkflowStore:
                               (project_id, workflow_id)).rowcount:
                 raise WorkbenchError(404, '未找到该工作流。')
 
-    def create_run(self, project_id: str, definition: Definition, inputs: dict) -> dict:
+    def role_references(self, role_id: str) -> dict:
+        query = """
+            SELECT entry.project_id,entry.id,json_extract(entry.data, ?) AS name,
+                   json_group_array(json_extract(node.value, '$.id')) AS nodes {extra}
+            FROM {table} entry, json_each(entry.data, ?) node
+            WHERE json_extract(node.value, '$.type') = 'agent' AND json_extract(node.value, '$.config.roleId') = ?
+            GROUP BY entry.project_id,entry.id ORDER BY entry.{stamp} DESC,entry.id
+        """
+        workflows, executions = [], []
+        for row in self.db.execute(query.format(table='definitions', extra='', stamp='updated_at'),
+                                   ('$.name', '$.nodes', role_id)):
+            workflows.append(dict(projectId=row['project_id'], id=row['id'], name=row['name'],
+                                  nodeIds=json.loads(row['nodes'])))
+        for row in self.db.execute(query.format(table='runs', extra=',workflow_id,status', stamp='created_at'),
+                                   ('$.snapshot.name', '$.snapshot.nodes', role_id)):
+            executions.append(dict(projectId=row['project_id'], id=row['id'], workflowId=row['workflow_id'],
+                                   status=row['status'], name=row['name'], nodeIds=json.loads(row['nodes'])))
+        active = {'pending', 'running', 'waiting_review', 'waiting_approval', 'paused'}
+        return dict(workflows=workflows, executions=executions,
+                    activeExecutions=[row for row in executions if row['status'] in active])
+
+    def create_run(self, project_id: str, definition: Definition, inputs: dict, *, role_snapshots=None) -> dict:
         stamp = now()
         run = dict(id=uuid4().hex, workflow_id=definition.id, snapshot=definition.model_dump(mode='json'),
                    project_id=project_id, inputs=inputs, status='pending',
                    nodes={node.id: dict(status='pending', attempts=[], output=None, error=None, review=None)
                           for node in definition.nodes}, artifacts=[], created_at=stamp, updated_at=stamp,
                    finished_at=None, result=None, error=None, pause_requested=False)
+        if role_snapshots:
+            run['roleSnapshots'] = role_snapshots
         with self.db as db:
             db.execute('INSERT INTO runs (id,project_id,workflow_id,status,created_at,data) VALUES (?,?,?,?,?,?)',
                        (run['id'], project_id, definition.id, run['status'], stamp, dump(run)))

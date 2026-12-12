@@ -6,6 +6,11 @@ import type { Collection } from '../../shared/workbench'
 import { agent, configKey, providerName, providersKey } from '../agent/api'
 import type { Value } from '../agent/api'
 import { ConfigField, isEffortField, isModelField } from '../agent/Settings'
+import { rolesQueryOptions } from '../roles/api'
+import type { RoleOverrides } from '../roles/api'
+import { RoleSelector } from '../roles/RoleSelector'
+import { RoleOverridesEditor } from '../roles/RoleOverridesEditor'
+import { RoleConfigPreview } from '../roles/RoleConfigPreview'
 import type { Definition, Descriptor, InputType, Json, JsonMap, StartResource, WorkflowInput, WorkflowNode } from './api'
 import { workflowKey, workflows } from './api'
 import { inputLabels, InputSettings, NovelResourcePicker, refCategory, refValue, ResourceField, sameRef, VariablePicker } from './Fields'
@@ -261,11 +266,70 @@ function AgentSkill({ project, value, change }: { project: string; value: string
     {skills.isError && <p role="alert" className="error-text">无法读取工作台 Skill 列表。 <button type="button" disabled={skills.isFetching}
       onClick={() => void skills.refetch()}>重试读取 Skill 列表</button></p>}
     {empty && <small className="muted">工作台没有可选 Skill。</small>}
-    {missing && <small className="muted">未找到当前选择，已保留；可改选或选择「不指定」清空。</small>}
+    {missing && <small className="muted">当前 Skill 未找到，选择已保留。</small>}
     <small id={hint} className="muted">
-      所有小说共用 Skill。请在工作台根目录（novel_workbench）下放置 <code>.agents/skills/&lt;名称&gt;/SKILL.md</code>，不读取小说目录中的 Skill。
+      来源：工作台根目录的 <code>.agents/skills/&lt;名称&gt;/SKILL.md</code>（所有小说共用）
     </small>
   </div>
+}
+type RoleResourceFields = 'chapter' | 'volume' | 'resourceRefs'
+type NodeRoleOverrides = Omit<RoleOverrides, RoleResourceFields> & Partial<Record<RoleResourceFields, Json>>
+function nodeRoleOverrides(value?: Json): NodeRoleOverrides {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as NodeRoleOverrides : {}
+}
+function schemaFields(value?: Json): Record<string, string> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === 'string')) : {}
+}
+function RoleAgentConfig({ definition, node, resources, change }: {
+  definition: Definition; node: WorkflowNode; resources: Resources; change: ConfigChange
+}) {
+  const projectId = definition.project_id
+  const roles = useQuery(rolesQueryOptions())
+  const roleId = text(node.config.roleId)
+  const role = roles.data?.find(item => item.id === roleId)
+  const { chapter, volume, resourceRefs, ...overrides } = nodeRoleOverrides(node.config.roleOverrides)
+  const literalRefs = (raw?: Json) => refList(raw).filter(ref => !ref.id.includes('{{'))
+  const chapterRef = literalRefs(chapter).find(ref => ref.collection === 'chapters')
+  const volumeRef = literalRefs(volume).find(ref => ref.collection === 'volumes')
+  const refs = [...literalRefs(node.config.references), ...literalRefs(resourceRefs)]
+  const legacyTimeout = node.strategy.timeout_seconds
+  const timeout = overrides.timeout === undefined && Number.isInteger(legacyTimeout) ? legacyTimeout : overrides.timeout
+  const preview = { ...overrides, timeout, chapter: chapterRef, volume: volumeRef, resourceRefs: refs.length ? refs : undefined }
+  const dynamic = [chapter, volume, resourceRefs, node.config.references].some(raw => raw !== undefined && text(raw).includes('{{'))
+  const resourceOverrides = {
+    ...(chapter === undefined ? {} : { chapter }), ...(volume === undefined ? {} : { volume }),
+    ...(resourceRefs === undefined ? {} : { resourceRefs }),
+  }
+  const setOverrides = (next: NodeRoleOverrides) => change('roleOverrides', Object.keys(next).length ? next as Json : undefined)
+  return <section className="wf-stack" aria-label="Agent 角色配置">
+    <RoleSelector value={roleId} projectId={projectId} roles={roles.data} onChange={id => change('roleId', id)} />
+    {roleId && !role && roles.isSuccess && <p className="error-text" role="alert">引用的角色已删除或不存在；请选择其他角色。</p>}
+    {role && <>
+      <RoleOverridesEditor role={role} projectId={projectId} value={overrides} resourceSelectors={false}
+        onChange={({ chapter: _chapter, volume: _volume, resourceRefs: _refs, ...next }) => setOverrides({ ...next, ...resourceOverrides })} />
+      <fieldset className="wf-group wf-stack"><legend>角色资源上下文与覆盖</legend>
+        {([
+          ['chapter', '角色目标章节', 'chapters'],
+          ['volume', '角色目标分卷', 'volumes'],
+          ['resourceRefs', '节点额外角色资源', undefined],
+        ] as const).map(([key, label, collection]) => <RefExpression key={key} definition={definition} node={node.id}
+          label={label} resources={resources} collection={collection} multiple={key === 'resourceRefs'} value={resourceOverrides[key]}
+          change={value => {
+            const next = { ...overrides, ...resourceOverrides }
+            if (value === undefined) delete next[key]
+            else next[key] = value
+            setOverrides(next)
+          }} />)}
+        <small className="muted">章节、分卷留空：继承同名工作流输入</small>
+        {Object.keys(resourceOverrides).length > 0 && <div><button type="button" onClick={() => setOverrides({})}>清除所有节点角色覆盖</button></div>}
+      </fieldset>
+      {dynamic && <p className="muted">变量资源：运行时解析</p>}
+      <RoleConfigPreview roleId={roleId} projectId={projectId} overrides={preview} />
+      {(overrides.format === undefined ? role.format : overrides.format) === 'json' &&
+        <NamedFields label="添加 JSON 字段" value={schemaFields(node.config.schema)} change={value => change('schema', value)} />}
+    </>}
+  </section>
 }
 function Conditions({ definition, node, change }: { definition: Definition; node: WorkflowNode; change: ConfigChange }) {
   const raw = node.config.conditions
@@ -308,6 +372,7 @@ export function NodeConfig({ definition, node, descriptor, resources, change, ch
   changeInputs: (inputs: WorkflowInput[], reads: StartResource[]) => void
 }) {
   const config = node.config
+  const usesRole = node.type === 'agent' && Object.hasOwn(config, 'roleId')
   const set = (key: string, value?: Json, read?: StartResource) => {
     const next = { ...config }
     if (value === undefined) delete next[key]
@@ -347,18 +412,32 @@ export function NodeConfig({ definition, node, descriptor, resources, change, ch
     {node.type === 'prompt' && <>{expression('template', '提示词模板', 8)}
       {!!missing.size && <p className="error-text">未定义或不在上游的变量：{[...missing].join('、')}</p>}
       <details><summary>提示词预览（使用输入默认值）</summary><pre>{preview || '没有提示词。'}</pre></details></>}
-    {node.type === 'agent' && <><AgentConfig project={definition.project_id} values={config} change={(key, value) => {
-      if (key === 'provider' && value !== config.provider) {
-        const { model: _model, thinking: _thinking, permission: _permission, provider: _provider, skill: _skill, ...next } = config
-        change({ config: value === undefined ? next : { ...next, provider: value } })
-      } else set(key, value)
-    }} />{expression('prompt', '任务提示词 / 输入变量', 5)}
-      {config.provider === 'agy' && <AgentSkill project={definition.project_id} value={typeof config.skill === 'string' ? config.skill : ''} change={value => set('skill', value)} />}
-      {refs('references', 'Agent 引用资源', undefined, true)}
-      <Select label="输出格式" value={text(config.format ?? 'markdown')} options={formats} change={value => set('format', value)} />
-      {config.format === 'json' && <NamedFields label="添加 JSON 字段" value={Object.fromEntries(Object.entries(config.schema ?? {}).filter(([, value]) => typeof value === 'string')) as Record<string, string>} change={value => set('schema', value)} />}
+    {node.type === 'agent' && <>
+      <Select label="Agent 配置模式" value={usesRole ? 'role' : 'manual'} options={{ manual: '手动配置', role: '角色配置' }} change={value => {
+        if (value === 'role') set('roleId', '')
+        else {
+          const { roleId: _roleId, roleOverrides: _roleOverrides, ...manual } = config
+          change({ config: { ...manual, provider: manual.provider ?? descriptor?.fields.find(field => field.id === 'provider')?.default ?? 'agy' } })
+        }
+      }} />
+      {usesRole ? <RoleAgentConfig key={`${node.id}:${text(config.roleId)}`} definition={definition} node={node} resources={resources}
+        change={(key, value) => {
+          if (key === 'roleId') {
+            const { roleOverrides: _previous, ...next } = config
+            change({ config: { ...next, roleId: value ?? '' } })
+          } else set(key, value)
+        }} /> : <AgentConfig project={definition.project_id} values={config} change={(key, value) => {
+        if (key === 'provider' && value !== config.provider) {
+          const { model: _model, thinking: _thinking, permission: _permission, provider: _provider, skill: _skill, ...next } = config
+          change({ config: value === undefined ? next : { ...next, provider: value } })
+        } else set(key, value)
+      }} />}{expression('prompt', '任务提示词 / 输入变量', 5)}
+      {!usesRole && config.provider === 'agy' && <AgentSkill project={definition.project_id} value={typeof config.skill === 'string' ? config.skill : ''} change={value => set('skill', value)} />}
+      {(!usesRole || config.references !== undefined) && refs('references', 'Agent 引用资源', undefined, true)}
+      {!usesRole && <><Select label="输出格式" value={text(config.format ?? 'markdown')} options={formats} change={value => set('format', value)} />
+        {config.format === 'json' && <NamedFields label="添加 JSON 字段" value={schemaFields(config.schema)} change={value => set('schema', value)} />}</>}
       <Select label="会话策略" value={text(config.session ?? 'independent')} options={{ independent: '独立会话', shared: '工作流内共享会话' }} change={value => set('session', value)} />
-      {config.session === 'shared' && <label className="wf-field">共享会话标识<input value={text(config.session_key)} onChange={event => set('session_key', event.target.value)} /><small>由引擎验证 Provider 与运行配置是否兼容。</small></label>}</>}
+      {config.session === 'shared' && <label className="wf-field">共享会话标识<input value={text(config.session_key)} onChange={event => set('session_key', event.target.value)} /><small>共享要求：角色、指令、Skills、Provider 和原生配置兼容</small></label>}</>}
     {node.type === 'condition' && <Conditions definition={definition} node={node} change={set} />}
     {node.type === 'review' && <>{expression('content', '待审阅内容（留空使用上游输入）', 3, true)}{expression('reference', '对照原文（文本、命名 Markdown 段落或变量）', 3, true)}{refs('resources', '审阅相关小说资源', undefined, true)}
       <Select label="退回修改的上游 Agent" value={text(config.revision_node)} options={{ '': '不退回', ...Object.fromEntries(definition.nodes.filter(item => item.type === 'agent' && parents?.has(item.id)).map(item => [item.id, item.name])) }} change={value => set('revision_node', value || undefined)} />
@@ -377,8 +456,9 @@ export function NodeConfig({ definition, node, descriptor, resources, change, ch
       <small className="muted">创建或更新正式资源必须在产物页明确确认。</small></>}
     {node.type === 'end' && expression('summary', '汇总结果（JSON 或变量，留空使用上游输入）', 4, true)}
     <details open={node.type === 'agent' || undefined} className="wf-stack"><summary>执行策略</summary>
-      {node.type !== 'review' && <NumberField label="超时（秒）" min={1} value={node.strategy.timeout_seconds} change={value => change({ strategy: { ...node.strategy, timeout_seconds: value } })} />}
-      {node.type === 'agent' && <p className="muted">Agent 进入可能写盘的执行轮次后不会自动重试；失败或中断时，请先检查文件，再从运行标签手动确认重试。</p>}
+      {node.type !== 'review' && (!usesRole || node.strategy.timeout_seconds != null) && <NumberField label={usesRole ? '既有节点超时（角色覆盖优先）' : '超时（秒）'} min={1}
+        value={node.strategy.timeout_seconds} change={value => change({ strategy: { ...node.strategy, timeout_seconds: value } })} />}
+      {node.type === 'agent' && <p className="muted">可能写入文件的轮次不自动重试；请先检查文件，再到运行页重试。</p>}
       <NumberField label="最大重试次数" value={node.strategy.max_retries} change={value => change({ strategy: { ...node.strategy, max_retries: value } })} />
       <Select label="节点失败时" value={node.strategy.on_failure ?? 'fail'} options={{ fail: '停止工作流', skip: '跳过节点' }} change={value => change({ strategy: { ...node.strategy, on_failure: value as 'fail' | 'skip' } })} />
     </details>

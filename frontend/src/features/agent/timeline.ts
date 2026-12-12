@@ -14,6 +14,7 @@ export type Row = RowBase & (
   | { type: 'approval'; request: Omit<Approval, 'taskId'>; outcome?: string }
   | { type: 'file'; path: string; operation?: string; resource?: FileReference; diff?: string }
   | { type: 'notice'; label: string; text?: string }
+  | { type: 'role-context'; instructions: 'initial-user-message' | 'none'; skills: string[] }
   | { type: 'task'; task: Task }
 )
 
@@ -44,6 +45,11 @@ export function timeline(events: AgentEvent[]) {
       continue
     }
     if (kind === 'queue.update') { if (Array.isArray(data.items)) queue = data.items as typeof queue; continue }
+    if (kind === 'role.context') {
+      rows.push({ ...base, type: 'role-context', instructions: data.instructionMode === 'initial-user-message' ? data.instructionMode : 'none',
+        skills: Array.isArray(data.transmittedSkills) ? data.transmittedSkills.filter(item => typeof item === 'string') : [] })
+      continue
+    }
     if (kind === 'task.started' || kind === 'task.finished') {
       const task = data as unknown as Task
       tasks.set(task.id, task)

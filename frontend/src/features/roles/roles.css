@@ -1,0 +1,65 @@
+.role-workspace {
+  height: 100%;
+  min-width: 0;
+  overflow: auto;
+  padding: clamp(.8rem, 3vw, 2rem);
+  color: var(--fg);
+}
+.role-workspace > :not(.role-editor-form), .role-editor-form { max-width: 76rem; margin-inline: auto; }
+.role-workspace h2, .role-workspace h3, .role-snapshot h4, .role-card h3 { margin: 0; line-height: 1.3; font-weight: 650; overflow-wrap: anywhere; }
+.role-workspace h2 { font-size: 1.42rem; }
+.role-workspace h3, .role-card h3 { font-size: 1rem; }
+.role-page-header, .role-section-header, .role-identity, .role-inline { display: flex; align-items: center; gap: .6rem; }
+.role-page-header, .role-section-header { justify-content: space-between; flex-wrap: wrap; }
+.role-page-header { margin-bottom: .9rem; }
+.role-identity { min-width: 0; align-items: flex-start; }
+.role-identity > div { min-width: 0; }
+.role-identity p, .role-page-header p { margin: .15rem 0 0; overflow-wrap: anywhere; }
+.role-icon { min-width: 2.2rem; min-height: 2.2rem; padding: .25rem; display: inline-grid; place-items: center; background: var(--hover); border: 1px solid var(--border); border-radius: .55rem; color: var(--accent); flex: none; line-height: 1.2; max-width: 5rem; overflow-wrap: anywhere; }
+.role-inline { flex-wrap: wrap; }
+.role-inline input[type="search"] { flex: 1 1 12rem; }
+.role-stack, .role-editor-form { display: grid; gap: .65rem; align-content: start; }
+.role-workspace .role-editor-form .role-page-header { margin-bottom: 0; }
+.role-stack > p, .role-editor-form > p, .role-snapshot p, .role-card p, .role-section > p { margin-block: 0; }
+.role-list-controls { margin-block: 1rem; }
+.role-card-grid, .role-grid { display: grid; gap: .8rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+.role-card-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr)); margin-top: 1rem; }
+.role-card, .role-section, .role-embedded, .role-snapshot, .role-issues {
+  border: 1px solid var(--border); min-width: 0; border-radius: .55rem; background: var(--raised); padding: .85rem;
+}
+.role-card-description { white-space: pre-wrap; overflow-wrap: anywhere; }
+.role-summary { color: var(--muted); font-size: .85rem; overflow-wrap: anywhere; }
+.role-card-actions { margin-top: auto; padding-top: .3rem; }
+.role-tags { display: flex; flex-wrap: wrap; gap: .28rem; padding: 0; margin: 0; list-style: none; }
+.role-tags li { background: var(--hover); border-radius: .25rem; padding: .13rem .4rem; font-size: .78rem; overflow-wrap: anywhere; }
+.role-section { display: grid; gap: .85rem; align-content: start; }
+.role-editor-fields { border: 0; min-width: 0; display: grid; gap: 1rem; margin: 0; padding: 0; }
+.role-workspace .role-editor-fields:last-child { margin-bottom: 1.25rem; }
+.role-field { min-width: 0; display: grid; gap: .25rem; align-content: start; }
+.role-wide { grid-column: 1 / -1; }
+.role-field :is(input:not([type="checkbox"]), textarea, select) { width: 100%; min-width: 0; }
+.role-workspace :is(input:not([type="checkbox"]), select, textarea), .role-embedded :is(input:not([type="checkbox"]), select, textarea), .role-field input[type="file"] {
+  min-height: 2rem; max-width: 100%; border: 1px solid var(--border); border-radius: .3rem; padding: .35rem .55rem; background: var(--editor); color: var(--fg);
+}
+.role-field input[type="checkbox"] { justify-self: start; }
+.role-check { display: inline-flex; align-items: center; gap: .45rem; }
+.role-workspace .role-instructions { font: .95rem/1.6 var(--writing-font, monospace); width: 100%; min-width: 0; min-height: 18rem; resize: vertical; padding: .8rem; }
+.role-markdown { overflow-wrap: anywhere; min-width: 0; }
+.role-markdown pre, .role-snapshot pre { overflow: auto; padding: .65rem; border: 1px solid var(--border); border-radius: .3rem; background: var(--editor); white-space: pre-wrap; overflow-wrap: anywhere; }
+.role-embedded legend { padding-inline: .3rem; font-weight: 600; }
+.role-embedded details > :not(summary) { margin-block: .55rem; }
+.role-items { display: grid; gap: .3rem; list-style: none; margin: 0; padding: 0; }
+.role-items li { padding: .3rem .4rem; display: flex; align-items: center; justify-content: space-between; gap: .4rem; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.role-search-results { max-height: 13rem; overflow: auto; }
+.role-dialog-scroll { max-height: min(55vh, 30rem); overflow: auto; padding-right: .25rem; }
+.role-dialog-scroll ul, .role-issues ul, .role-snapshot ul { padding-left: 1.35rem; margin-block: .2rem; list-style: disc; }
+.role-warning { color: var(--fg); border-inline-start: 2px solid var(--accent); padding-inline-start: .4rem; overflow-wrap: anywhere; }
+.role-issues .role-warning { border-inline-start: none; }
+.role-danger { color: var(--danger, var(--fg)); }
+.role-values { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: .25rem .75rem; margin: 0; }
+.role-values dt { color: var(--muted); overflow-wrap: anywhere; }
+.role-values dd { margin: 0; overflow-wrap: anywhere; }
+.role-values dd small { display: inline-block; margin-left: .5rem; color: var(--muted); }
+.role-value { display: contents; }
+.role-snapshot, .role-snapshot section, .role-issues { overflow-wrap: anywhere; min-width: 0; }
+.role-snapshot summary, .role-section summary, .role-embedded summary { cursor: pointer; }

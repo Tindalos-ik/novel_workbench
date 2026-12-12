@@ -20,6 +20,7 @@ from ..resources import Resources
 from .context import (
     RESOURCE_SELECTORS, ExecutionContext, chapter_read_entry, draft_revision_prompt, references, resource_read_config, text,
 )
+from .nodes import ROLE_RESOURCE_FIELDS, json_schema, role_mode
 from .skills import read_skill, require_skill
 
 
@@ -156,6 +157,11 @@ def _dynamic(value):
     return next(references(value), None) is not None
 
 
+def _shared_role_compatible(left, right):
+    return (left is right if left is None or right is None else
+            all(left[key] == right[key] for key in ("role", "provider", "effective", "skills", "instructionMode")))
+
+
 def _mode(config):
     mode = config.get("mode", "artifact")
     if mode not in ("artifact", "draft", "create", "update"):
@@ -278,13 +284,85 @@ class WorkflowServices:
             f'## {row["title"]}\n\n{row["content"]}' for row in records if row["content"])
         return dict(content=content, resources=records)
 
+    def _session_key(self, config, adapter, *, fixed=False):
+        session = config.get("session") or "independent"
+        if session == "independent":
+            return None
+        if session != "shared":
+            raise invalid("未知的 Agent 会话策略。")
+        key = config.get("session_key")
+        if not isinstance(key, str) or not key.strip() or len(key) > 120 or (fixed and _dynamic(key)):
+            raise invalid("共享 Agent 会话需要有效的共享键；角色节点必须使用固定文本。")
+        if not capabilities(adapter)["resume"]:
+            raise invalid("该 Agent 不支持原生会话复用。")
+        return key
+
+    def freeze_roles(self, definition, invalid_nodes):
+        snapshots, issues = {}, []
+        shared = {}
+        root = None
+        for node in definition.nodes:
+            if node.type != "agent" or node.id in invalid_nodes:
+                continue
+            config = node.config
+            role = role_mode(config)
+            try:
+                if role:
+                    overrides = {key: value for key, value in config.get("roleOverrides", {}).items()
+                                 if key not in ROLE_RESOURCE_FIELDS}
+                    if _dynamic(overrides):
+                        raise invalid("只有章节、分卷和小说资源覆盖支持工作流变量；其他角色覆盖在启动时冻结。")
+                    snapshot = self.runtime.roles.resolve(config["roleId"], overrides=overrides,
+                                                          project_id=definition.project_id, defer_resources=True)
+                    if "timeout" not in overrides and node.strategy.timeout_seconds is not None:
+                        snapshot["timeout"] = node.strategy.timeout_seconds
+                        snapshot["sources"]["timeout"] = "override"
+                    if snapshot["format"] == "json" and not json_schema(config.get("schema")):
+                        raise invalid("JSON 输出需要声明输出字段与基础类型。")
+                    if root is None:
+                        root = self._agent_root(self._resources(definition.project_id))
+                    adapter, _ = self.runtime.registry.require(snapshot["provider"], root, new_session=True)
+                    key = self._session_key(config, adapter, fixed=True)
+                    snapshots[node.id] = snapshot
+                else:
+                    snapshot = None
+                    key = config.get("session_key") if config.get("session") == "shared" else None
+                if isinstance(key, str) and not _dynamic(key) and not draft_revision_prompt(config, node.id):
+                    shared.setdefault(key, []).append((node, snapshot))
+            except WorkbenchError as exc:
+                issues.append(dict(code="agent_role", message=exc.detail, node_id=node.id))
+        for group in shared.values():
+            first = group[0][1]
+            if any(not _shared_role_compatible(first, snapshot) for _, snapshot in group[1:]):
+                issues.extend(dict(code="agent_role_shared", node_id=node.id,
+                                   message="同一共享会话组必须使用相同角色、角色指令、Skills、Provider 和原生配置；不能混用手动配置。")
+                              for node, _ in group)
+        return snapshots, issues
+
+    def resolve_node_role(self, config, context, snapshot):
+        overrides = config.get("roleOverrides", {})
+        task = {}
+        for key, collection in (("chapter", C.CHAPTERS), ("volume", C.VOLUMES)):
+            if key in overrides:
+                group, ident = _ref(context.materialize(overrides[key]), collection, field=f"roleOverrides.{key}")
+                task[key] = dict(collection=group.value, id=ident)
+            elif isinstance(value := context.inputs.get(key), dict) and value.get("collection") == collection.value:
+                task[key] = value
+        # Start document reads return records with content and metadata, not just their refs.
+        refs = []
+        for field, raw in (("references", config.get("references")), ("roleOverrides.resourceRefs", overrides.get("resourceRefs"))):
+            for index, value in enumerate(_refs(context.materialize(raw))):
+                group, ident = _ref(value, field=f"{field}[{index}]")
+                refs.append(dict(collection=group.value, id=ident))
+        resources = self._resources(context.project_id)
+        return self.runtime.roles.resolve_resources(snapshot, resources, context=task, resource_refs=refs)
+
     def _agent_config(self, config, project_id, root):
         provider = config.get("provider")
         if not isinstance(provider, str) or not provider:
             raise invalid("请选择可用的 Agent Provider。")
         adapter, _ = self.runtime.registry.require(provider, root, new_session=True)
         declared = fields(adapter)
-        caps = capabilities(adapter)
         values = {}
         for key in ("model", "thinking"):
             if config.get(key) is not None:
@@ -302,15 +380,7 @@ class WorkflowServices:
                 values.update(permission)
             else:
                 raise invalid("原生权限需使用 Provider 声明的权限字段。")
-        session = config.get("session") or "independent"
-        key = config.get("session_key") if session == "shared" else None
-        if session not in ("independent", "shared"):
-            raise invalid("未知的 Agent 会话策略。")
-        if session == "shared":
-            if not isinstance(key, str) or not key.strip() or len(key) > 120:
-                raise invalid("共享 Agent 会话需要有效的共享键。")
-            if not caps["resume"]:
-                raise invalid("该 Agent 不支持原生会话复用。")
+        key = self._session_key(config, adapter)
         settings = self.runtime.settings
         settings.replace(provider, "session", values, project_id, persist=False)
         effective = {**settings.view(provider, "project", project_id)["effective"], **values}
@@ -367,9 +437,11 @@ class WorkflowServices:
     def _validate_agent(self, config, definition, node_id):
         keys = ("provider", "model", "thinking", "permission", "session", "session_key")
         refs = config.get("references")
+        role = role_mode(config)
+        if role and refs is None:
+            return
         resources = self._resources(definition.project_id)
-        root = self._agent_root(resources)
-        if "skill" in config:
+        if not role and "skill" in config:
             require_skill(self.skill_root, config["skill"])
         for index, value in enumerate(_refs(refs)):
             if not _dynamic(value):
@@ -377,6 +449,9 @@ class WorkflowServices:
                 group, ident = _ref(value, field=field)
                 if resources.find(group, ident) is None:
                     raise invalid(f"{field} = {group.value}/{ident}：未在该项目找到所选小说资料。")
+        if role:
+            return  # Role-only fields and shared role groups are checked in freeze_roles.
+        root = self._agent_root(resources)
         if any(_dynamic(config.get(key)) for key in keys):
             if not _dynamic(config.get("provider")):
                 self.runtime.registry.require(config.get("provider"), root, new_session=True)
@@ -387,7 +462,7 @@ class WorkflowServices:
             return
         for other in definition.nodes:
             candidate = other.config
-            if (other.type == "agent" and other.id != node_id and candidate.get("session") == "shared"
+            if (other.type == "agent" and other.id != node_id and not role_mode(candidate) and candidate.get("session") == "shared"
                     and not draft_revision_prompt(candidate, other.id)
                     and candidate.get("session_key") == key and not any(_dynamic(candidate.get(k)) for k in keys)):
                 try:
@@ -445,8 +520,14 @@ class WorkflowServices:
         refs = config.get("references")
         pid = context.project_id
         root = self._agent_root(self._resources(pid))
-        provider, key, values, effective = self._agent_config(config, pid, root)
         runtime, store = self.runtime, self.runtime.store
+        snapshot = meta.get("role_snapshot")
+        if snapshot is None:
+            provider, key, values, effective = self._agent_config(config, pid, root)
+        else:
+            provider, effective = snapshot["provider"], snapshot["effective"]
+            key = self._session_key(config, runtime.registry.adapter(provider), fixed=True)
+            values = effective
         if revision is not None:
             if not preceding or preceding["status"] != "completed" or not (sid := preceding.get("session_id")):
                 raise WorkbenchError(409, "无法确认原稿关联的 Agent 会话；未发送修改请求。")
@@ -461,6 +542,9 @@ class WorkflowServices:
         else:
             row = store.shared_workflow(pid, context.workflow_id, context.execution_id, key) if key is not None else None
         if row is not None:
+            original = json.loads(row["role_snapshot"]) if row["role_snapshot"] is not None else None
+            if not _shared_role_compatible(original, snapshot):
+                raise WorkbenchError(409, "共享会话的角色配置不兼容，未发送消息。")
             if row["provider"] != provider or json.loads(row["workflow"])["effective"] != effective:
                 raise WorkbenchError(409, "共享会话的 Provider、模型或原生配置不兼容，未发送消息。")
             runtime.ensure_idle(row["id"])
@@ -473,6 +557,7 @@ class WorkflowServices:
             bound = meta.get("bound_resource_versions")
             # Runtime also verifies the native ID returned by the provider before sending any prompt.
             if (compact and not refs and revision["same_output"] and prior.get("draft_prompt_digest") == digest
+                    and (snapshot is None or not snapshot["resources"])
                     and (bound is None or prior.get("resources") == bound)
                     and prior.get("native_session_id") == row["native_id"]
                     and store.is_latest_completed_task(row["id"], preceding.get("task_id"))):
@@ -504,14 +589,16 @@ class WorkflowServices:
 
         if row is None:
             title = redact(f'工作流 · {meta["node_id"]}', 160)
-            row = store.create_workflow(pid, provider, root, title, values, origin, key, effective)
+            kwargs = {"role_snapshot": snapshot} if snapshot is not None else {}
+            row = store.create_workflow(pid, provider, root, title, values, origin, key, effective, **kwargs)
         sid = row["id"]
         emit = meta.get("emit")
         # The sink persists possible submission before Runtime can start a turn with native side effects.
         if emit is not None and isawaitable(pending := emit(
                 dict(kind="workflow.agent_dispatch", session_id=sid, **origin, data={}))):
             await pending
-        tid = runtime.start_workflow(row, root, prompt, resource_refs, origin)["id"]
+        kwargs = {"role_snapshot": snapshot} if snapshot is not None else {}
+        tid = runtime.start_workflow(row, root, prompt, resource_refs, origin, **kwargs)["id"]
         try:
             result = await self._agent_result(sid, tid, provider, format_, origin, emit)
             if digest is not None:
@@ -614,7 +701,8 @@ class WorkflowServices:
         except ValidationError:
             raise invalid("产物内容或元数据不符合目标资源格式。") from None
         receipt.update(collection=group.value, id=key, base_version=previous.revision if previous else None,
-                       version=resources.repo.document_revision(group, document), document=document.model_dump(mode="json"))
+                       version=resources.repo.document_revision(group, document, previous=previous),
+                       document=document.model_dump(mode="json"))
         return receipt
 
     @staticmethod

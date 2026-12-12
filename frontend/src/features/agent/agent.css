@@ -18,6 +18,15 @@
 .agent-detail[open] > summary { margin-block-end: .5rem; }
 .agent-sidebar-content { display: grid; gap: .45rem; padding: .3rem .45rem .9rem; }
 .agent-sidebar-actions { display: flex; justify-content: space-between; }
+.agent-manage-roles { justify-content: flex-start; }
+.agent-manage-roles[aria-current='page'] { background: var(--selected); color: var(--accent); }
+.agent-create-mode { margin-bottom: .65rem; }
+.dialog-box:has(> .agent-role-launch) { width: min(48rem, calc(100% - 2rem)); }
+.agent-role-launch { display: grid; gap: .8rem; min-width: 0; }
+.agent-role-launch fieldset { min-width: 0; }
+.agent-role-launch h3 { margin-bottom: .35rem; font-weight: 650; }
+.agent-role-meta { margin-block-start: .28rem; align-items: baseline; }
+.agent-role-pane { flex: 1 1 0; min-height: 0; min-width: 0; overflow: auto; }
 .agent-sidebar-content .sidebar-search { padding-inline: .45rem; }
 .agent-sidebar-filter { display: grid; gap: .3rem; }
 .agent-sidebar-filter > input { width: 100%; min-width: 0; }

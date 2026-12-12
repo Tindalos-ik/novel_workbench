@@ -80,8 +80,32 @@ def structured(content: str, schema: dict) -> dict:
     return output
 
 
+ROLE_RESOURCE_FIELDS = ("chapter", "volume", "resourceRefs")
+ROLE_MANUAL_FIELDS = ("provider", "model", "thinking", "permission", "skill", "format")
+
+
+def role_mode(config):
+    return "roleId" in config
+
+
+def agent_format(config):
+    if not role_mode(config):
+        return config.get("format")
+    overrides = config.get("roleOverrides")
+    return overrides.get("format") if isinstance(overrides, dict) else None
+
+
+def json_schema(schema):
+    return (isinstance(schema, dict) and schema
+            and all(k and isinstance(v, str) and v in JSON_TYPES for k, v in schema.items()))
+
+
 async def agent(config, context, services):
-    if "skill" in config:
+    if role_mode(config):
+        resolved = context.materialize({key: item for key, item in config.items()
+                                        if key not in ("roleId", "roleOverrides", *ROLE_MANUAL_FIELDS, "references")})
+        resolved["format"] = context.execution_metadata["role_snapshot"]["format"] or "markdown"
+    elif "skill" in config:
         skill_id = selected_skill(config, "agent")
         resolved = {key: context.materialize(item) for key, item in config.items() if key != "skill"}
         resolved["skill"] = skill_id
@@ -280,12 +304,16 @@ def start_errors(config: dict) -> Iterable[str]:
 
 
 def agent_errors(config: dict) -> Iterable[str]:
+    if role_mode(config):
+        role_id = config["roleId"]
+        if not isinstance(role_id, str) or not role_id.strip() or "{{" in role_id:
+            yield "请选择一个固定的 Agent 角色。"
+        if "roleOverrides" in config and not isinstance(config["roleOverrides"], dict):
+            yield "角色覆盖配置必须是对象。"
     if config.get("session") == "shared" and not (isinstance(config.get("session_key"), str) and config["session_key"].strip()):
         yield "共享会话需要会话组标识。"
-    if config.get("format") == "json":
-        schema = config.get("schema")
-        if not isinstance(schema, dict) or not schema or any(not k or not isinstance(v, str) or v not in JSON_TYPES for k, v in schema.items()):
-            yield "JSON 输出需要声明输出字段与基础类型。"
+    if agent_format(config) == "json" and not json_schema(config.get("schema")):
+        yield "JSON 输出需要声明输出字段与基础类型。"
 
 
 def review_errors(config: dict) -> Iterable[str]:
@@ -335,7 +363,10 @@ class NodeType:
 
     def check(self, config: dict) -> Iterable[str]:
         expected = {"text": str, "long_text": str, "number": (int, float), "boolean": bool}
+        uses_role = self.type == "agent" and role_mode(config)
         for field in self.fields:
+            if uses_role and field.id in ROLE_MANUAL_FIELDS:
+                continue
             item = config.get(field.id)
             if item is None or isinstance(item, str) and not item.strip():
                 if field.required:
@@ -365,6 +396,7 @@ NODE_TYPES = {
             F("template", "提示词模板", "long_text", required=True),
         ), outputs=(Port(id="out", type="string"),)),
         NodeType("agent", "Agent", "创作", "让现有 Agent Runtime 执行创作任务。", "Bot", agent, (
+            F("roleId", "Agent 角色"), F("roleOverrides", "节点角色覆盖", "json"),
             F("provider", "Agent Provider", required=True), F("model", "模型"), F("thinking", "思考强度"), F("permission", "原生权限", "json"),
             F("prompt", "任务提示词", "long_text"), F("references", "引用资源", "resource"),
             F("format", "输出格式", "select", ("markdown", "text", "json"), "markdown"), F("schema", "JSON 输出字段", "json"),

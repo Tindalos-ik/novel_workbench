@@ -4,10 +4,13 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Body, Depends, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
-from pydantic import Field, JsonValue, StringConstraints, ValidationError
+from pydantic import Field, JsonValue, StrictBool, StringConstraints, ValidationError, model_validator
 
 from ..errors import WorkbenchError
 from ..models import Collection, Identifier, Input, reject_null
+from ..repository import Repository
+from ..resources import Resources
+from ..roles.schemas import RoleDraft, RoleOverrides
 from .public import redact
 from .resources import instructions, lookup, search
 from .store import session, task
@@ -41,8 +44,22 @@ class CreateSession(Input):
     title: Title = '新会话'
     group: Group = ''
     config: dict[str, JsonValue] = Field(default_factory=dict, max_length=64)
+    roleId: Identifier | None = None
+    roleOverrides: RoleOverrides | None = None
+    roleDraft: RoleDraft | None = None
+    roleTest: StrictBool = False
 
     _reject_null = reject_null('provider')
+
+    @model_validator(mode='after')
+    def role_source(self):
+        if self.roleId is not None or self.roleDraft is not None:
+            if ((self.roleDraft is not None and (self.roleId is not None or not self.roleTest))
+                    or self.provider is not None or self.config):
+                raise ValueError('角色会话必须使用单一角色来源和 roleOverrides；草稿仅可用于角色测试。')
+        elif self.roleTest or self.roleOverrides is not None:
+            raise ValueError('请指定要使用的角色。')
+        return self
 
 
 class PatchSession(Input):
@@ -228,10 +245,23 @@ def agent_router(runtime, projects):
     @regular.post('/sessions', status_code=201)
     async def create(pid: Project, body: CreateSession):
         cwd = root(pid)
-        provider = body.provider or runtime.settings.preferences(pid)['effectiveDefaultProvider']
+        snapshot = None
+        if body.roleId is not None or body.roleDraft is not None:
+            with projects.lock:
+                snapshot = runtime.roles.resolve(
+                    body.roleId, draft=body.roleDraft, overrides=body.roleOverrides, project_id=pid,
+                    resources=Resources(Repository(cwd)), test=body.roleTest)
+            provider, config = snapshot['provider'], snapshot['effective']
+        else:
+            provider = body.provider or runtime.settings.preferences(pid)['effectiveDefaultProvider']
+            config = body.config
         registry.require(provider, cwd, new_session=True)
-        runtime.settings.replace(provider, 'session', body.config, pid, persist=False)
-        row = db.create(pid, provider, cwd, redact(body.title, 160), redact(body.group, 120), body.config)
+        if snapshot is None:
+            runtime.settings.replace(provider, 'session', config, pid, persist=False)
+        title = (snapshot['role']['name'] if snapshot is not None and 'title' not in body.model_fields_set
+                 else body.title)
+        row = db.create(pid, provider, cwd, redact(title, 160), redact(body.group, 120), config,
+                        role_snapshot=snapshot)
         return session(row)
 
     @regular.get('/sessions/{sid}')

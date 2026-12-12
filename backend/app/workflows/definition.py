@@ -186,8 +186,8 @@ def unsupported_resource_nodes(definition: Definition) -> list[dict]:
             for node in definition.nodes if node.type == "resource"]
 
 
-def validate(definition: Definition) -> list[dict]:
-    from .nodes import NODE_TYPES
+def validate(definition: Definition, *, role_formats: dict | None = None) -> list[dict]:
+    from .nodes import ROLE_MANUAL_FIELDS, NODE_TYPES, agent_format, role_mode
 
     issues = unsupported_resource_nodes(definition)
     if issues:
@@ -239,7 +239,7 @@ def validate(definition: Definition) -> list[dict]:
             start_configs[node.id] = config
         for message in spec.check(config):
             issue("config", message, node.id)
-        if "skill" in node.config:
+        if "skill" in node.config and not (node.type == "agent" and role_mode(node.config)):
             try:
                 selected_skill(node.config, node.type)
             except WorkbenchError as exc:
@@ -327,9 +327,16 @@ def validate(definition: Definition) -> list[dict]:
                         issue("variable_node", f"变量只能引用上游节点：{key}。", node_id)
                     elif len(path) > 1:
                         source = nodes[key]
-                        schema = source.config.get("schema") if source.type == "agent" and source.config.get("format") == "json" else None
+                        schema, format_ = None, None
+                        if source.type == "agent":
+                            format_ = agent_format(source.config)
+                            schema = source.config.get("schema")
+                            if role_mode(source.config) and format_ is None and isinstance(schema, dict):
+                                format_ = "json"  # Inherited output format is verified by the resolver.
+                            if role_formats is not None:
+                                format_ = role_formats.get(key, format_)
                         field = path[1]
-                        if source.type in ("condition", "prompt") or (source.type == "agent" and source.config.get("format") != "json"):
+                        if source.type in ("condition", "prompt") or (source.type == "agent" and format_ != "json"):
                             issue("variable_field", f"上游节点 {key} 的输出没有子字段。", node_id)
                         elif isinstance(schema, dict):
                             if field not in schema:
@@ -360,7 +367,9 @@ def validate(definition: Definition) -> list[dict]:
                 issue("required_port", f"缺少必要的输入端口连接：{port.id}。", node.id)
         upstream = closure(node.id, incoming) - {node.id}
         config = start_configs.get(node.id, node.config)
-        if "skill" in config:
+        if node.type == "agent" and role_mode(config):
+            config = {key: value for key, value in config.items() if key not in ROLE_MANUAL_FIELDS}
+        elif "skill" in config:
             config = {key: value for key, value in config.items() if key != "skill"}
         if node.id in start_resource_ids and isinstance(entries := config["resources"], list):
             check_references({key: value for key, value in config.items() if key != "resources"},

@@ -1,7 +1,9 @@
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test, expect } from '../fixtures/application.js';
 import { createLibraryItem, importCorpus, library, libraryAction, libraryItem, select } from '../fixtures/library.js';
 import { projectFor } from '../fixtures/project.js';
-import { documents } from '../fixtures/storage.js';
+import { documents, readMarkdown } from '../fixtures/storage.js';
 import { button, dialog, editor, submit, writeBody } from '../fixtures/ui.js';
 
 test('世界观：默认分类、自定义嵌套分类、正文落盘、移动和标题搜索', async ({ page, app }) => {
@@ -63,4 +65,55 @@ test('语料库：新建编辑、导入 Markdown 与 TXT、正文搜索与剪贴
   await button(page, '复制正文').click();
   // Windows clipboard may round-trip LF as CRLF. Keep all Markdown whitespace.
   await expect.poll(async () => (await page.evaluate(() => navigator.clipboard.readText())).replaceAll('\r\n', '\n')).toBe(markdown);
+});
+
+test('语料库：混合标准与共享语料，读取并移动共享语料后保留文件格式', async ({ page, app }) => {
+  const root = await projectFor(page, app);
+  await button(page, '语料库').click();
+  const side = library(page, '语料库');
+  const source = '写作技巧';
+  const destination = '参考资料';
+  const localTitle = '本地港湾札记';
+  // An existing destination sibling makes the move form send a nonzero order.
+  await createLibraryItem(side, '语料', localTitle, destination);
+  const metadata = {
+    shared_id: '36c2f87ced0e496ba2f13ecb6e52cc35',
+    title: '共享港湾札记',
+    category_path: [source],
+    tags: ['港湾'],
+    source: '航海笔记',
+    notes: '保留原文格式',
+    contributor: '采编者甲',
+    updated_at: '2026-12-12T04:13:54.603282Z',
+  };
+  const body = '# 海风\n\n风将**帆影**推入港湾。  \n钟声渐远。\n';
+  const path = join(root, 'corpus', `${metadata.shared_id}.md`);
+  await writeFile(path, `---\n${JSON.stringify(metadata)}\n---\n${body}`, 'utf8');
+
+  await page.reload();
+  await button(page, '语料库').click();
+  const shared = libraryItem(side, metadata.title);
+  const local = libraryItem(side, localTitle);
+  await expect(local).toBeVisible();
+  await button(side, `折叠 ${source}`).click();
+  await expect(shared).toBeHidden();
+  await button(side, `展开 ${source}`).click();
+  await shared.click();
+  await expect(editor(page)).toContainText('风将**帆影**推入港湾。');
+
+  await libraryAction(side, metadata.title, '移动');
+  const move = dialog(page, '移动资源');
+  await select(move, '所属分类', destination);
+  await submit(move, '保存');
+  await button(side, `折叠 ${destination}`).click();
+  await expect(shared).toBeHidden();
+  await expect(local).toBeHidden();
+  await button(side, `展开 ${destination}`).click();
+  await expect(local).toBeVisible();
+  await shared.click();
+  await expect(editor(page)).toContainText('风将**帆影**推入港湾。');
+
+  const stored = await readMarkdown(path);
+  expect(stored.metadata).toEqual({ ...metadata, category_path: [destination], updated_at: expect.any(String) });
+  expect(stored.body).toBe(body);
 });

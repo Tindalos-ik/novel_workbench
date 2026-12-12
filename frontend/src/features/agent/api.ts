@@ -1,5 +1,7 @@
 import { request } from '../../shared/api'
 import type { Collection } from '../../shared/workbench'
+import type { RoleSnapshot } from '../roles/api'
+import type { RoleSessionSource } from '../roles/launch'
 import type { ContextUsage, Usage } from './timeline'
 
 export type Value = string | number | boolean
@@ -28,7 +30,12 @@ export interface Session {
   id: string; projectId: string; provider: string; title: string; group: string; archived: boolean; cwd: string
   status: Status; connected: boolean; hasNativeSession: boolean; activeTaskId: string | null; createdAt: string; updatedAt: string
   source?: 'chat' | 'workflow'; workflow?: { workflow_id: string; execution_id: string; node_id: string; attempt_id: string }
+  roleSnapshot?: RoleSnapshot | null; roleTest?: boolean
 }
+type SessionCreate = { title?: string; group?: string } & (
+  | { provider: string; config?: Values; roleId?: never; roleDraft?: never }
+  | RoleSessionSource
+)
 export interface Task {
   id: string; sessionId: string; status: Status | 'completed' | 'cancelled'; createdAt: string; startedAt: string | null; finishedAt: string | null; error: string | null
 }
@@ -80,7 +87,7 @@ export const agent = {
   saveConfig: (project: string | undefined, id: string, scope: Scope, values: Values) => call<Config>(configPath(id, scope), scope === 'global' ? undefined : project, put({ values })),
   sessions: (project: string, params: { q?: string; group?: string; archived: boolean; limit: number; offset: number }, signal?: AbortSignal) => call<Session[]>(`/sessions${query(params)}`, project, { signal }),
   session: (project: string, sid: string, signal?: AbortSignal) => call<Session>(sessionPath(sid), project, { signal }),
-  create: (project: string, data: { provider: string; title?: string; group?: string; config?: Values }) => call<Session>('/sessions', project, post(data)),
+  create: (project: string, data: SessionCreate) => call<Session>('/sessions', project, post(data)),
   patch: (project: string, sid: string, data: { title?: string; group?: string; archived?: boolean }) => call<Session>(sessionPath(sid), project, { method: 'PATCH', data }),
   remove: (project: string, sid: string) => call<void>(sessionPath(sid), project, { method: 'DELETE' }),
   message: (project: string, sid: string, data: Input) => call<Task>(`${sessionPath(sid)}/messages`, project, post(data)),

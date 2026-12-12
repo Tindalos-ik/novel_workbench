@@ -19,6 +19,7 @@ from .models import Collection, Identifier, Resource, ResourceCreate, ResourcePa
 from .projects import Project, ProjectCreate, ProjectOpen, ProjectPatch, Projects, default_state_dir
 from .repository import Repository, initialize
 from .resources import Resources
+from .roles.router import role_router
 from .workflows.api import workflow_router
 from .workflows.engine import WorkflowEngine
 from .workflows.services import WorkflowServices
@@ -46,6 +47,16 @@ def create_app(state_dir: Path | None = None) -> FastAPI:
         return Resources(Repository(root))
 
     workflows = WorkflowEngine(WorkflowStore(directory), WorkflowServices(resources, agents, skill_root=workbench_root()))
+
+    def role_resources(project_id: str) -> Resources:
+        selected = resources(project_id)
+        root = selected.repo.root
+        if root.is_relative_to(directory) or directory.is_relative_to(root):
+            raise WorkbenchError(409, "小说目录必须与工作台私有状态目录分开。")
+        return selected
+
+    agents.roles.resources = role_resources
+    agents.roles.workflow_references = workflows.store.role_references
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -141,6 +152,7 @@ def create_app(state_dir: Path | None = None) -> FastAPI:
                                  headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
 
     api.include_router(agent_router(agents, projects))
+    api.include_router(role_router(agents.roles))
 
     @api.get("/{collection}")
     def list_resources(collection: Collection, project_id: ProjectId) -> list[Resource]:

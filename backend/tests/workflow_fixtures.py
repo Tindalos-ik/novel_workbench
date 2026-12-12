@@ -90,7 +90,9 @@ class ScriptedProvider:
     commands = ("omp",)
     capabilities = dict(streaming=True, resume=True, interrupt=True, approval=True, modelSelection=True)
     fields = [dict(id="model", label="模型", type="string", allowCustom=True),
-              dict(id="effort", label="思考强度", type="select", options=["low", "high"])]
+              dict(id="effort", label="思考强度", type="select", options=["low", "high"]),
+              dict(id="approvalMode", label="原生审批", type="select", options=["always-ask", "always-ask-cached"],
+                   apply="restart")]
 
     def __init__(self, audit=None):
         self.audit = audit

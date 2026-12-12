@@ -4,6 +4,8 @@ import { ArrowDown, Copy, Download, FileText, GitBranch, Send, Settings2, Square
 import { explain } from '../../shared/api'
 import { Modal, usePrompt } from '../../shared/Prompts'
 import type { Collection } from '../../shared/workbench'
+import { RoleSnapshotView } from '../roles/RoleSnapshotView'
+import { RoleIcon, roleModelInfo } from '../roles/RoleSelector'
 import { agent, configKey, isActive, providerName, providersKey, sessionKey, sessionsKey, statusLabels } from './api'
 import type { Approval, Attachment, FileReference, Input, NativeState, ResourceRef, Session, Task } from './api'
 import { Composer, InstructionsEditor, attachment, emptyDraft } from './Composer'
@@ -43,16 +45,16 @@ function RawResult({ label, value }: { label: string; value: unknown }) {
   return value === undefined || value === null ? null : <><h4>{label}</h4><pre>{typeof value === 'string' ? value : JSON.stringify(value, null, 2)}</pre></>
 }
 
-export function AgentChat({ session, onSession, openSession, openDocument, draftCache, inspect, openWorkflow }: {
+export function AgentChat({ session, onSession, openSession, openDocument, draftCache, inspect, openWorkflow, openRole }: {
   session: Session; onSession: (next: Session) => void; openSession: (next: Session) => void; openDocument: (collection: Collection, id: string) => void; draftCache: Map<string, Draft>
-  inspect?: boolean; openWorkflow?: (id: string) => void
+  inspect?: boolean; openWorkflow?: (id: string) => void; openRole?: (id: string, title: string) => void
 }) {
-  const { id: sid, projectId: project } = session
+  const { id: sid, projectId: project, roleSnapshot } = session
   const workflowOwned = inspect || session.source === 'workflow'
   const [draft, setDraft] = useState(() => draftCache.get(sid) ?? emptyDraft)
   const [error, setError] = useState('')
   const [feedback, setFeedback] = useState('')
-  const [dialog, setDialog] = useState<'config' | 'instructions' | null>(null)
+  const [dialog, setDialog] = useState<'config' | 'instructions' | 'role' | null>(null)
   const [posted, setPosted] = useState<string>()
   const [anchored, setAnchored] = useState(true)
   const client = useQueryClient()
@@ -63,15 +65,18 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
   const provider = useQuery({ queryKey: providersKey, queryFn: ({ signal }) => agent.providers(signal), retry: false }).data?.find(p => p.id === session.provider)
   const native = useQuery({ queryKey: ['agent', project, sid, 'native', session.status, session.activeTaskId, session.connected],
     retry: false, enabled: !!provider?.adapterAvailable, queryFn: async () => (await agent.action<NativeState>(project, sid, 'state')).result, staleTime: 3000 }).data
-  const config = useQuery({ queryKey: configKey(project, sid, 'session'), queryFn: ({ signal }) => agent.config(project, sid, 'session', signal), enabled: !!provider?.adapterAvailable, retry: false }).data
+  const config = useQuery({ queryKey: configKey(project, sid, 'session'), queryFn: ({ signal }) => agent.config(project, sid, 'session', signal), enabled: !roleSnapshot && !!provider?.adapterAvailable, retry: false }).data
   const models = useQuery({ queryKey: ['agent', project, 'models', session.provider, sid], queryFn: ({ signal }) => agent.models(project, session.provider, sid, signal), enabled: false, retry: false }).data?.models
   const modelKey = config?.fields.find(isModelField)?.id
   const configured = native?.modelId ?? (typeof native?.model === 'string' ? native.model : native?.model?.id)
-  const modelId = (modelKey ? config?.effective[modelKey] : undefined) ?? configured
+  const roleValues = roleSnapshot ? roleModelInfo(roleSnapshot.effective, provider) : undefined
+  const roleModel = configured ?? roleValues?.model
+  const roleEffort = native?.thinkingLevel ?? roleValues?.effort
+  const modelId = roleSnapshot ? roleModel : (modelKey ? config?.effective[modelKey] : undefined) ?? configured
   const currentModel = models?.find(model => model.id === modelId || `${model.provider}/${model.id}` === modelId)
     ?? (modelId === undefined ? models?.find(model => model.isDefault) : undefined)
   const images = provider?.capabilities.images === true && currentModel?.modalities?.includes('image') === true
-  const capability = (id: 'fork' | 'compact' | 'queue' | 'steer') => provider?.capabilities[id] === true && native?.actions?.[id] === true
+  const capability = (id: 'fork' | 'compact' | 'queue' | 'steer') => (id !== 'fork' || !roleSnapshot) && provider?.capabilities[id] === true && native?.actions?.[id] === true
   const forkBefore = !workflowOwned && capability('fork') && native?.actions?.forkBefore === true && session.hasNativeSession && !inProgress && !session.archived
   const list = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)
@@ -200,15 +205,29 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
         }}>手动重试</button>}
       </details>
     }
+    if (row.type === 'role-context') return <details className="agent-trace"><summary>角色上下文传递</summary>
+      <p>{row.instructions === 'initial-user-message' ? '角色指令已随首条普通用户消息传递' : '未传递角色指令'}</p>
+      <p>已传递的 Skills：{row.skills.join('、') || '无'}</p>
+    </details>
     if (row.type === 'notice') return <details className="agent-trace"><summary>{row.label}</summary>{row.text && <p>{row.text}</p>}</details>
   }
   return <section className="agent-chat" aria-label="Agent 会话">
     <header className="agent-chat-heading">
       <div><h1>{session.title}</h1><div className="agent-chat-meta"><SessionStatus session={session} /><span>{providerName(session.provider)}</span><span>{session.connected ? '原生已连接' : '原生未连接'}</span>
         {session.archived && <span>已归档</span>}<span title={session.cwd}>{session.cwd}</span></div>
-        <small className="muted">创建于 {new Date(session.createdAt).toLocaleString()} · 最近活动 {new Date(session.updatedAt).toLocaleString()}</small></div>
+        <small className="muted">创建于 {new Date(session.createdAt).toLocaleString()} · 最近活动 {new Date(session.updatedAt).toLocaleString()}</small>
+        {roleSnapshot && <div className="agent-chat-meta agent-role-meta">
+          <RoleIcon role={roleSnapshot.role} />
+          {openRole && !roleSnapshot.draft ? <button type="button" className="agent-link" aria-label={`查看角色定义：${roleSnapshot.role.name}`}
+            onClick={() => openRole(roleSnapshot.role.id, roleSnapshot.role.name)}>{roleSnapshot.role.name}</button>
+            : <strong>{roleSnapshot.role.name}</strong>}
+          {session.roleTest && <span>角色测试 · {roleSnapshot.draft ? '未保存草稿' : '已保存角色'}</span>}
+          <span>模型：{roleModel ?? 'Provider 默认（未报告）'}</span><span>思考强度：{roleEffort ?? 'Provider 默认（未报告）'}</span>
+        </div>}
+      </div>
       <div className="agent-toolbar">
-        {!workflowOwned && <><button type="button" className="compact-button" aria-label="模型与思考" onClick={() => setDialog('config')} disabled={!provider?.adapterAvailable}><Settings2 size={15} /> {configured ?? '模型与思考'}{native?.thinkingLevel ? ` · ${native.thinkingLevel}` : ''}</button>
+        {roleSnapshot && <button type="button" className="compact-button" aria-label="角色配置快照" onClick={() => setDialog('role')}><FileText size={15} /> 角色配置快照</button>}
+        {!workflowOwned && <>{!roleSnapshot && <button type="button" className="compact-button" aria-label="模型与思考" onClick={() => setDialog('config')} disabled={!provider?.adapterAvailable}><Settings2 size={15} /> {configured ?? '模型与思考'}{native?.thinkingLevel ? ` · ${native.thinkingLevel}` : ''}</button>}
         <button type="button" className="compact-button" onClick={() => setDialog('instructions')}><FileText size={15} /> 项目指令</button></>}
         {openWorkflow && session.workflow && <button type="button" className="compact-button" onClick={() => openWorkflow(session.workflow!.execution_id)}><GitBranch size={15} /> 打开来源运行</button>}
         <button type="button" className="compact-button" disabled={download.isPending} onClick={() => download.mutate()}><Download size={15} /> 导出 Markdown</button>
@@ -226,7 +245,7 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
     }}><div className="agent-thread-body">
       {history.hasEarlier && <button type="button" className="agent-more" disabled={history.loadingEarlier} onClick={() => void history.loadEarlier(rememberAnchor)}>加载更早记录</button>}
       {history.connection === 'loading' && <p role="status">正在读取会话历史…</p>}
-      {history.connection !== 'loading' && !view.rows.length && <div className="agent-thread-empty"><strong>开始对话</strong><p>发送消息后，Agent 的回复和执行记录会显示在这里。</p></div>}
+      {history.connection !== 'loading' && !view.rows.length && <div className="agent-thread-empty"><strong>暂无消息</strong></div>}
       {view.rows.map(row => <div key={row.seq} data-event-seq={row.seq}>{renderRow(row)}</div>)}
       {inProgress && <p className="muted" role="status">{session.status === 'waiting_approval' ? '等待审批…' : '正在生成…'}</p>}
     </div></div>
@@ -256,11 +275,15 @@ export function AgentChat({ session, onSession, openSession, openDocument, draft
         </Composer>
         {provider && !provider.available && <p className="muted">当前 Agent 不可用，请在设置中检查。</p>}
       </form>}</>}
-      {workflowOwned && <p className="muted">工作流会话：请在运行标签控制工作流；原生权限仍在此审批。</p>}
+      {workflowOwned && <p className="muted">工作流会话 · 在运行页控制</p>}
     </div>
-    {dialog === 'config' && provider && <Modal title="会话模型与其他设置" close={() => setDialog(null)} description="配置当前会话的模型与思考参数。">
+    {dialog === 'config' && provider && <Modal title="会话模型与其他设置" close={() => setDialog(null)}>
       <ConfigEditor project={project} provider={provider} scope="session" target={sid} liveFields={native?.fields} />
     </Modal>}
     {dialog === 'instructions' && <InstructionsEditor project={project} provider={session.provider} close={() => setDialog(null)} />}
+    {dialog === 'role' && roleSnapshot && <Modal title="角色配置快照" close={() => setDialog(null)}
+      description="会话创建时的配置">
+      <RoleSnapshotView snapshot={roleSnapshot} />
+    </Modal>}
   </section>
 }

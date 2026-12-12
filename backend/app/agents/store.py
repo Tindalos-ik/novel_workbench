@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     created TEXT NOT NULL, updated TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS by_project ON sessions(project_id, archived, updated);
+CREATE TABLE IF NOT EXISTS session_roles (
+    sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    role_id TEXT, snapshot TEXT NOT NULL, context_state TEXT NOT NULL DEFAULT 'pending'
+);
+CREATE INDEX IF NOT EXISTS by_session_role ON session_roles(role_id);
 CREATE TABLE IF NOT EXISTS workflow_sessions (
     sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     workflow_id TEXT NOT NULL, execution_id TEXT NOT NULL, shared_key TEXT, data TEXT NOT NULL,
@@ -63,8 +68,13 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 CREATE TABLE IF NOT EXISTS executables (provider TEXT PRIMARY KEY, path TEXT NOT NULL);
 '''
-_SESSIONS = """SELECT sessions.*, (SELECT data FROM workflow_sessions WHERE sid=sessions.id) AS workflow
-               FROM sessions"""
+_SESSIONS = """SELECT sessions.*, (SELECT data FROM workflow_sessions WHERE sid=sessions.id) AS workflow,
+                      session_roles.snapshot AS role_snapshot, session_roles.context_state AS role_context
+               FROM sessions LEFT JOIN session_roles ON session_roles.sid=sessions.id"""
+
+
+def role_snapshot(row):
+    return json.loads(row['role_snapshot']) if row['role_snapshot'] is not None else None
 
 
 def session(row) -> dict:
@@ -76,6 +86,10 @@ def session(row) -> dict:
                   source='workflow' if origin is not None else 'chat')
     if origin is not None:
         result['workflow'] = origin
+    if (snapshot := role_snapshot(row)) is not None:
+        result['roleSnapshot'] = snapshot
+        if snapshot.get('roleTest'):
+            result['roleTest'] = True
     return result
 
 
@@ -159,9 +173,12 @@ class Store:
             raise WorkbenchError(404, '未找到该 Agent 会话。')
         return row
 
-    def create(self, pid, provider, cwd, title, group, config, *, native=None, state_key=None):
+    def create(self, pid, provider, cwd, title, group, config, *, native=None, state_key=None,
+               role_snapshot=None):
         with self.db:
             sid = self._create(pid, provider, cwd, title, group, config, native, state_key)
+            if role_snapshot is not None:
+                self._create_role(sid, provider, role_snapshot)
         return self.by_id(sid)
 
     def _create(self, pid, provider, cwd, title, group, config, native=None, state_key=None):
@@ -171,13 +188,47 @@ class Store:
                         (sid, pid, provider, str(cwd), title, group, native, state_key or sid, dump(config), stamp, stamp))
         return sid
 
-    def create_workflow(self, pid, provider, cwd, title, values, origin, shared_key, effective):
+    def _create_role(self, sid, provider, snapshot):
+        if snapshot['provider'] != provider:
+            raise WorkbenchError(409, '会话 Provider 与角色快照不一致。')
+        role_id = None if snapshot.get('draft') else snapshot['role']['id']
+        self.db.execute('INSERT INTO session_roles(sid,role_id,snapshot) VALUES (?,?,?)',
+                        (sid, role_id, dump(snapshot)))
+
+    def create_workflow(self, pid, provider, cwd, title, values, origin, shared_key, effective, *,
+                        role_snapshot=None):
         with self.db as db:
             sid = self._create(pid, provider, cwd, title, '工作流', values)
             db.execute('INSERT INTO workflow_sessions(sid,workflow_id,execution_id,shared_key,data) VALUES (?,?,?,?,?)',
                        (sid, origin['workflow_id'], origin['execution_id'], shared_key,
                         dump(dict(origin=origin, effective=effective))))
+            if role_snapshot is not None:
+                if role_snapshot['effective'] != effective:
+                    raise WorkbenchError(409, '工作流原生配置与角色快照不一致。')
+                self._create_role(sid, provider, role_snapshot)
         return self.by_id(sid)
+
+    def role_references(self, role_id):
+        rows = self.db.execute('''SELECT sessions.id, project_id, title, status,
+                                  (SELECT data FROM workflow_sessions WHERE sid=sessions.id) AS workflow
+                                  FROM session_roles JOIN sessions ON sessions.id=session_roles.sid
+                                  WHERE role_id=? ORDER BY updated DESC, id''', (role_id,))
+        result = []
+        for row in rows:
+            ref = dict(id=row['id'], projectId=row['project_id'], title=row['title'], status=row['status'])
+            if row['workflow'] is not None:
+                ref['workflow'] = json.loads(row['workflow'])['origin']
+            result.append(ref)
+        return result
+
+    def role_context_submitted(self, sid):
+        with self.db as db:
+            db.execute("UPDATE session_roles SET context_state='submitted' WHERE sid=?", (sid,))
+
+    def role_context_delivered(self, sid, tid, data):
+        with self.db as db:
+            db.execute("UPDATE session_roles SET context_state='delivered' WHERE sid=?", (sid,))
+            self._event(sid, tid, 'role.context', data)
 
     def shared_workflow(self, pid, workflow_id, execution_id, key):
         return self.db.execute(_SESSIONS + ''' WHERE project_id=? AND id=(

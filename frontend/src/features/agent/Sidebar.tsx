@@ -1,7 +1,7 @@
 import { useDeferredValue, useState } from 'react'
 import * as Dropdown from '@radix-ui/react-dropdown-menu'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Ellipsis, Plus, Search, Settings2 } from 'lucide-react'
+import { ContactRound, Ellipsis, Plus, Search, Settings2 } from 'lucide-react'
 import { Modal, usePrompt } from '../../shared/Prompts'
 import { explain } from '../../shared/api'
 import { agent, isActive, preferenceKey, providerName, providersKey, sessionKey, sessionsKey, statusLabels } from './api'
@@ -12,7 +12,9 @@ export function SessionStatus({ session }: { session: Session }) {
   return <span className={`agent-status ${session.status}`}><span className="agent-status-dot" />{statusLabels[session.status] ?? session.status}</span>
 }
 
-function SessionDialog({ project, initial, close, saved }: { project: string; initial?: Session; close: () => void; saved: (session: Session) => void }) {
+function SessionDialog({ project, initial, close, saved, useRole }: {
+  project: string; initial?: Session; close: () => void; saved: (session: Session) => void; useRole: () => void
+}) {
   const providers = useQuery({ queryKey: providersKey, queryFn: ({ signal }) => agent.providers(signal), enabled: !initial, retry: false })
   const preferences = useQuery({ queryKey: preferenceKey(project), queryFn: ({ signal }) => agent.preferences(project, signal), enabled: !initial, retry: false })
   const [selected, setSelected] = useState('')
@@ -23,7 +25,8 @@ function SessionDialog({ project, initial, close, saved }: { project: string; in
   const submit = useMutation({ mutationFn: (data: { title: string; group: string }) => initial
     ? agent.patch(project, initial.id, data)
     : agent.create(project, { provider: id!, title: data.title || undefined, group: data.group || undefined }), onSuccess: saved })
-  return <Modal title={initial ? '重命名与分组' : '新建 Agent 会话'} close={close} busy={submit.isPending} description={initial ? '修改会话名称与分组。' : '选择 Agent 并创建新会话。'}>
+  return <Modal title={initial ? '重命名与分组' : '新建 Agent 会话'} close={close} busy={submit.isPending}>
+    {!initial && <div className="agent-toolbar agent-create-mode"><button type="button" className="compact-button" onClick={useRole}>使用角色创建</button></div>}
     <form className="dialog-form" onSubmit={event => {
       event.preventDefault()
       if (!id || submit.isPending) return
@@ -46,8 +49,9 @@ function SessionDialog({ project, initial, close, saved }: { project: string; in
   </Modal>
 }
 
-export function AgentSidebar({ project, active, open, removed, settings }: {
-  project: string; active: string; open: (session: Session) => void; removed: (sid: string) => void; settings: () => void
+export function AgentSidebar({ project, active, rolesActive, open, removed, settings, manageRoles, useRole }: {
+  project: string; active: string; rolesActive: boolean; open: (session: Session) => void; removed: (sid: string) => void
+  settings: () => void; manageRoles: () => void; useRole: () => void
 }) {
   const [term, setTerm] = useState('')
   const [group, setGroup] = useState('')
@@ -88,6 +92,7 @@ export function AgentSidebar({ project, active, open, removed, settings }: {
   return <div className="agent-sidebar-content">
     <div className="agent-sidebar-actions"><button type="button" className="compact-button" onClick={() => setEdit('new')}><Plus size={15} /> 新建会话</button>
       <button type="button" className="icon-button" title="Agent 设置" aria-label="Agent 设置" onClick={settings}><Settings2 size={16} /></button></div>
+    <button type="button" className="compact-button agent-manage-roles" onClick={manageRoles} aria-current={rolesActive ? 'page' : undefined}><ContactRound size={15} /> 角色管理</button>
     <label className="sidebar-search"><Search size={14} /><input type="search" aria-label="搜索会话" placeholder="搜索会话或消息" value={term} onChange={event => setTerm(event.target.value)} /></label>
     <div className="agent-sidebar-filter"><input type="search" aria-label="按分组筛选" placeholder="按分组筛选" value={group} onChange={event => setGroup(event.target.value)} />
       <label><input type="checkbox" checked={archived} onChange={event => setArchived(event.target.checked)} /> 已归档</label></div>
@@ -100,7 +105,8 @@ export function AgentSidebar({ project, active, open, removed, settings }: {
       <h2 className="agent-group-label">{groupName || '未分组'}</h2>
       {entries.map(entry => <div key={entry.id} className={`agent-session-row ${entry.id === active ? 'selected' : ''}`}>
         <button type="button" className="agent-session-select" onClick={() => open(entry)} aria-current={entry.id === active ? 'true' : undefined}>
-          <strong title={entry.title}>{entry.title}</strong><small><SessionStatus session={entry} /> · {providerName(entry.provider)}</small>
+          <strong title={entry.title}>{entry.title}</strong><small><SessionStatus session={entry} /> · {providerName(entry.provider)}
+            {entry.roleTest ? ' · 角色测试' : entry.roleSnapshot ? ` · 角色：${entry.roleSnapshot.role.name}` : ''}</small>
           <time dateTime={entry.updatedAt} title="最近活动">{new Date(entry.updatedAt).toLocaleString()}</time>
         </button>
         {entry.source !== 'workflow' && <Dropdown.Root><Dropdown.Trigger asChild><button type="button" className="icon-button" aria-label={`会话操作：${entry.title}`}><Ellipsis size={17} /></button></Dropdown.Trigger>
@@ -112,7 +118,7 @@ export function AgentSidebar({ project, active, open, removed, settings }: {
       </div>)}
     </section>)}
     {list.hasNextPage && <button type="button" disabled={list.isFetchingNextPage} onClick={() => void list.fetchNextPage()}>加载更多会话</button>}
-    {edit && <SessionDialog project={project} initial={edit === 'new' ? undefined : edit} close={() => setEdit(null)} saved={entry => {
+    {edit && <SessionDialog project={project} initial={edit === 'new' ? undefined : edit} close={() => setEdit(null)} useRole={() => { setEdit(null); useRole() }} saved={entry => {
       changed(entry); setEdit(null)
       if (edit === 'new') { setArchived(false); setTerm(''); setGroup(''); open(entry) }
     }} />}

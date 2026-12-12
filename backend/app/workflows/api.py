@@ -32,7 +32,8 @@ def _public_definition(definition: Definition):
 
 
 def _invalid_definition(errors):
-    detail = errors[0]['message'] if errors[0]['code'] == UNSUPPORTED_RESOURCE_CODE else '工作流验证失败。'
+    specific = {UNSUPPORTED_RESOURCE_CODE, 'agent_role', 'agent_role_shared'}
+    detail = next((entry['message'] for entry in errors if entry['code'] in specific), '工作流验证失败。')
     return JSONResponse({'detail': detail, 'errors': errors}, status_code=422)
 
 
@@ -83,13 +84,20 @@ def workflow_router(engine: WorkflowEngine, projects, resources):
         definition = body.model_copy(update={'project_id': project_id})
         errors = validate(definition)
         if errors and errors[0]['code'] == UNSUPPORTED_RESOURCE_CODE:
-            return errors
+            return errors, {}
         invalid_nodes = {entry['node_id'] for entry in errors if 'node_id' in entry}
         with projects.lock:
             for node in definition.nodes:
                 if node.id not in invalid_nodes:
-                    errors.extend(services.validate_node(node, definition))
-        return errors
+                    node_errors = services.validate_node(node, definition)
+                    if node_errors:
+                        invalid_nodes.add(node.id)
+                        errors.extend(node_errors)
+            snapshots, role_errors = services.freeze_roles(definition, invalid_nodes)
+        errors.extend(role_errors)
+        if not errors and snapshots:
+            errors = validate(definition, role_formats={node: snapshot['format'] for node, snapshot in snapshots.items()})
+        return errors, snapshots
 
     def save(project_id: str, body: Definition, workflow_id: str | None = None):
         if errors := unsupported_resource_nodes(body):
@@ -120,7 +128,7 @@ def workflow_router(engine: WorkflowEngine, projects, resources):
 
     @router.post('/validate')
     async def report(project_id: Project, body: DefinitionBody):
-        errors = issues(project_id, body)
+        errors, _ = issues(project_id, body)
         return {'valid': not errors, 'errors': errors}
 
     @router.get('/runs')
@@ -237,7 +245,8 @@ def workflow_router(engine: WorkflowEngine, projects, resources):
     @router.post('/{workflow_id}/runs', status_code=202)
     async def start(project_id: Project, workflow_id: Identifier, body: Start):
         definition = store.definition(project_id, workflow_id)
-        if errors := issues(project_id, definition):
+        errors, snapshots = issues(project_id, definition)
+        if errors:
             return _invalid_definition(errors)
         inputs = validate_inputs(definition, body.inputs)
         with projects.lock:
@@ -258,6 +267,6 @@ def workflow_router(engine: WorkflowEngine, projects, resources):
                         raise invalid(f'工作流输入引用了不存在的资源：{field.label}。') from None
                     if field.type == 'timeline' and resource.kind != 'event':
                         raise invalid(f'工作流输入需要一个时间线事件：{field.label}。')
-        return engine.enqueue(project_id, definition, inputs)
+        return engine.enqueue(project_id, definition, inputs, role_snapshots=snapshots)
 
     return router

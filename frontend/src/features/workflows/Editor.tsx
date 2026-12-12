@@ -33,11 +33,11 @@ function Launch({ definition, resources, close, started }: { definition: Definit
     try { started(await workflows.start(definition.project_id, definition.id, values)) }
     catch (failure) { setError(explain(failure)); setPending(false) }
   }
-  return <Modal title={`运行「${definition.name}」`} description="本次运行使用已保存的工作流快照。" close={close} busy={pending}>
+  return <Modal title={`运行「${definition.name}」`} description="使用已保存的工作流" close={close} busy={pending}>
     <form className="dialog-form" onSubmit={event => { event.preventDefault(); void launch() }}><fieldset disabled={pending} className="wf-stack wf-launch-fields">
       {definition.inputs.map(input => <InputValue key={input.id} field={input} label={`${input.label || input.id}${input.required ? ' *' : ''}`}
         project={definition.project_id} resources={resources} value={valueOf(input)} change={value => setValues(previous => ({ ...previous, [input.id]: value }))} />)}
-      {!definition.inputs.length && <p className="muted">此工作流不需要额外输入。</p>}
+      {!definition.inputs.length && <p className="muted">无需输入</p>}
     </fieldset>{error && <p role="alert" className="error-text">{error}</p>}
     <div className="dialog-actions"><button type="button" onClick={close} disabled={pending}>取消</button><button type="submit" className="primary-button" disabled={pending}><Play size={14} /> {pending ? '正在启动…' : '开始运行'}</button></div></form>
   </Modal>

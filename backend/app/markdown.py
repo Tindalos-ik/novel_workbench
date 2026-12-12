@@ -57,9 +57,12 @@ def dump(document: Document, path: Path) -> bytes:
         from .files import json_bytes
 
         return json_bytes(document.model_dump(mode="json", exclude=exclude))
-    metadata = document.model_dump(mode="json", exclude={"body", *exclude})
+    return dump_markdown(document.model_dump(mode="json", exclude={"body", *exclude}), document.body)
+
+
+def dump_markdown(metadata: dict, body: str) -> bytes:
     front = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False, default_flow_style=False)
-    return f"---\n{front}---\n{document.body}".encode("utf-8")
+    return f"---\n{front}---\n{body}".encode("utf-8")
 
 
 class VisibleHTML(HTMLParser):

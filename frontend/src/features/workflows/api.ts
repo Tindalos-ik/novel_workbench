@@ -1,5 +1,6 @@
 import { request } from '../../shared/api'
 import type { ResourceRef } from '../agent/api'
+import type { RoleSnapshot } from '../roles/api'
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
 export type JsonMap = Record<string, Json>
@@ -27,12 +28,14 @@ export interface Issue { code?: string; message: string; node_id?: string | null
 export interface Validation { valid: boolean; errors: Issue[]; warnings?: Issue[] }
 export interface Attempt {
   id?: string; status?: string; inputs?: unknown; output?: unknown; error?: unknown; metadata?: Record<string, unknown>
+  roleSnapshot?: RoleSnapshot
   session_id?: string; task_id?: string; started_at?: string; finished_at?: string | null; feedback?: string; reviewer_feedback?: string
 }
 export interface Review { content?: Json; reference?: Json; resources?: Json; revision_node?: string | null; max_revisions?: number; revision_count?: number; attempt_id?: string; actions?: string[] }
 export interface NodeRun extends Attempt { status: string; attempts: Attempt[]; review?: Review | null }
 export interface Run {
   id: string; workflow_id: string; snapshot: Definition; inputs: JsonMap; status: string; nodes: Record<string, NodeRun>
+  roleSnapshots?: Record<string, RoleSnapshot>
   artifacts: (string | Artifact)[]; created_at: string; updated_at: string; finished_at?: string | null; pause_requested?: boolean
   result?: { output: unknown; resources?: ResourceRef[]; statistics?: Record<string, number> } | null; error?: unknown
 }

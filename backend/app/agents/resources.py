@@ -14,6 +14,7 @@ _INSTRUCTIONS = {'omp': '.omp/AGENTS.md', 'codex': 'AGENTS.md', 'agy': 'AGENTS.m
 _TEXT = {'text/plain', 'text/markdown'}
 _IMAGES = {'image/png', 'image/jpeg', 'image/webp', 'image/gif'}
 _WORKFLOW_PROMPT_PREVIEW_CHARS = 24_000
+_RESOURCE_EXCERPT_CHARS = 4_000
 
 
 def item(root, collection, stored, *, body=False):
@@ -90,7 +91,7 @@ def _valid_image(media, data):
     return data.startswith(b'RIFF') and data[8:12] == b'WEBP'
 
 
-def prepare(root, text, refs, uploads, images, *, workflow):
+def prepare(root, text, refs, uploads, images, *, workflow, excerpts=()):
     blocks, metadata, image_list, ref_list = [], [], [], []
     total = 0
     seen = set()
@@ -108,12 +109,18 @@ def prepare(root, text, refs, uploads, images, *, workflow):
                 raise
             raise WorkbenchError(exc.status, f'references[{index}] = {collection.value}/{ident}：{exc.detail}') from None
         body = record.pop('text')
+        label = '用户选取的小说资料'
+        if key in excerpts:
+            label = '用户选取的小说资料摘录'
+            record['delivery'] = 'excerpt'
+            if len(body) > _RESOURCE_EXCERPT_CHARS:
+                body = body[:_RESOURCE_EXCERPT_CHARS] + '\n[资料正文已截断]'
         if not workflow:
             size = len(body.encode('utf-8'))
             total += size
             if size > 128 * 1024 or total > 256 * 1024:
                 raise WorkbenchError(413, '引用正文过长，请减少引用或发送摘录。')
-        blocks.append(f'用户选取的小说资料：{record["title"]} ({record["path"]})\n{body}')
+        blocks.append(f'{label}：{record["title"]} ({record["path"]})\n{body}')
         ref_list.append({k: redact(v) for k, v in record.items()})
     total = 0
     for upload in uploads:

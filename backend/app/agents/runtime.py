@@ -8,13 +8,15 @@ from uuid import uuid4
 
 from . import DriverError
 from ..errors import WorkbenchError
-from ..files import checked
-from ..models import utcnow
+from ..files import checked, version, workbench_root
+from ..models import Collection, utcnow
+from ..roles.service import RoleService
+from ..workflows.skills import read_skill
 from .public import error_detail, model_catalog, public_event, public_state, redact
 from .registry import Registry
 from .resources import jump, prepare, relative_path
-from .settings import Settings, capabilities, validate_permissions
-from .store import Store, dump, session, task
+from .settings import Settings, capabilities, fields, validate_permissions
+from .store import ACTIVE, Store, dump, role_snapshot, session, task
 from .text import MAX_PUBLIC_TEXT, TextFilter
 
 
@@ -51,6 +53,48 @@ class Slot:
     finalizing: bool = False
 
 
+_ROLE_FORMATS = {
+    'markdown': '使用 Markdown 输出。',
+    'text': '使用纯文本输出。',
+    'json': '只输出有效 JSON，不添加代码围栏或其它说明。',
+}
+_ROLE_REUSE = ('role', 'provider', 'effective', 'skills', 'instructionMode', 'roleTest', 'draft')
+
+
+def _role_prompt(snapshot, text, *, initial, skill_root):
+    blocks, transmitted = [], []
+    mode = 'none'
+    if initial:
+        instructions = snapshot['role']['instructions']
+        if instructions.strip():
+            blocks.append(f'【角色指令：职责与工作约束】\n{instructions}')
+            mode = 'initial-user-message'
+        if snapshot['provider'] == 'agy':
+            for skill in snapshot['skills']:
+                if skill['delivery'] != 'prompt' or skill['status'] != 'available':
+                    continue
+                ident = skill['id']
+                try:
+                    path, body = read_skill(skill_root, ident)
+                except WorkbenchError:
+                    raise WorkbenchError(409, f'角色 Skill「{ident}」已不可安全读取；请新建会话或重新启动工作流。') from None
+                if version(body.encode('utf-8')) != skill['version']:
+                    raise WorkbenchError(409, f'角色 Skill「{ident}」已变更；请新建会话或重新启动工作流。')
+                blocks.append(f'【工作台 Skill：{ident}】\n真实文件：{dump(path.as_posix())}\n'
+                              f'使用下附正文，不要改用同名 Skill。其附属资料和脚本以该文件的父目录为基准，'
+                              f'继续遵守原生权限；Skill 不替代当前任务或输出要求。\n'
+                              f'--- SKILL.md 正文 ---\n{body}\n--- SKILL.md 正文结束 ---')
+                transmitted.append(ident)
+    if blocks:
+        blocks.append(f'【当前任务】\n{text}')
+        text = '\n\n'.join(blocks)
+    if snapshot.get('roleTest'):
+        text += '\n\n【测试要求】仅回复测试结果，不主动修改小说文件。'
+    if requirement := _ROLE_FORMATS.get(snapshot['format']):
+        text += f'\n\n【输出格式】{requirement}'
+    return text, dict(instructionMode=mode, transmittedSkills=transmitted) if initial else None
+
+
 class Runtime:
     open_timeout = 25
     turn_timeout = 20 * 60
@@ -63,6 +107,8 @@ class Runtime:
         self.registry = Registry(self.store)
         self.settings = Settings(self.store, self.registry)
         self.slots: dict[str, Slot] = {}
+        self.roles = RoleService(directory, self.settings, self.registry, skill_root=workbench_root())
+        self.roles.session_references = self.role_references
         self.changed = asyncio.Event()
         self.shutting_down = False
 
@@ -80,11 +126,33 @@ class Runtime:
         self.store.add(sid, tid, kind, data)
         self.notify()
 
+    def role_references(self, role_id):
+        sessions = self.store.role_references(role_id)
+        active = []
+        for ref in sessions:
+            slot = self.slots.get(ref['id'])
+            if ref['status'] in ACTIVE or (slot is not None and (
+                    slot.busy or slot.closing or slot.runner is not None or slot.interrupt is not None)):
+                active.append(ref)
+        return dict(sessions=sessions, activeSessions=active)
+
+    @staticmethod
+    def check_role_binding(row, root):
+        if row['role_snapshot'] is None:
+            return
+        if Path(row['cwd']) != root:
+            raise WorkbenchError(409, '小说根目录与角色会话快照不符；请新建会话。')
+        if row['role_context'] == 'submitted':
+            raise WorkbenchError(409, '首次角色上下文的原生提交未确认；请新建会话，原会话保留供查看。')
+        if row['role_context'] == 'delivered' and row['native_id'] is None:
+            raise WorkbenchError(409, '角色会话没有可恢复的原生上下文；请新建会话。')
+
     def slot_for(self, row, root):
         if self.shutting_down:
             raise WorkbenchError(503, '本地服务正在关闭。')
         if row['archived']:
             raise WorkbenchError(409, '请先取消归档再运行会话。')
+        self.check_role_binding(row, root)
         if row['native_id'] is not None and Path(row['cwd']) != root:
             raise WorkbenchError(409, '小说根目录与原生会话绑定不符；未恢复也未重发。')
         sid = row['id']
@@ -113,10 +181,10 @@ class Runtime:
             checked(current, directory=True)
         return current
 
-    async def _open(self, row, slot):
+    async def _open(self, row, slot, *, frozen_config=None):
         sid, provider = row['id'], row['provider']
         adapter, executable = self.registry.require(provider, slot.root)
-        config = self.configure_view(row)['effective']
+        config = frozen_config if frozen_config is not None else self.configure_view(row)['effective']
         validate_permissions(provider, config)
         if slot.driver is not None and (slot.config != config or slot.executable != executable):
             await self._disconnect(sid, slot, 'reconfigured')
@@ -300,15 +368,33 @@ class Runtime:
         refs = ((ref.collection, ref.id) for ref in message.resourceRefs)
         return self._start(row, root, message.text, refs, message.attachments, None)
 
-    def start_workflow(self, row, root, text, refs, origin):
-        return self._start(row, root, text, refs, (), origin)
+    def start_workflow(self, row, root, text, refs, origin, *, role_snapshot=None):
+        return self._start(row, root, text, refs, (), origin, turn_snapshot=role_snapshot)
 
-    def _start(self, row, root, text, refs, uploads, origin):
+    def _start(self, row, root, text, refs, uploads, origin, *, turn_snapshot=None):
         sid = row['id']
         self.ensure_idle(sid)
+        self.check_role_binding(row, root)
+        snapshot = role_snapshot(row)
+        if turn_snapshot is not None:
+            if snapshot is None or any(snapshot.get(key) != turn_snapshot.get(key) for key in _ROLE_REUSE):
+                raise WorkbenchError(409, '共享会话的角色上下文或原生配置不兼容；未发送当前任务。')
+            snapshot = turn_snapshot
+        excerpts = ()
+        if snapshot is not None:
+            combined = dict.fromkeys((Collection(ref['collection']), ref['id']) for ref in snapshot['resources'])
+            for ref in refs:
+                combined[ref] = None
+            refs = combined
+            excerpts = {(Collection(ref['collection']), ref['id']) for ref in snapshot.get('resourceDetails', ())
+                        if ref['delivery'] == 'excerpt'}
         adapter, _ = self.registry.require(row['provider'], root)
         text, attachments, record = prepare(root, text, refs, uploads, capabilities(adapter)['images'],
-                                            workflow=origin is not None)
+                                            workflow=origin is not None, excerpts=excerpts)
+        context = None
+        if snapshot is not None:
+            text, context = _role_prompt(snapshot, text, initial=row['role_context'] == 'pending',
+                                         skill_root=self.roles.skill_root)
         slot = self.slot_for(row, root)
         if origin is not None:
             record['workflow'] = origin
@@ -318,21 +404,28 @@ class Runtime:
         slot.snapshots.clear()
         created = self.store.start(sid, record, slot.driver is not None)
         slot.tid = created['id']
-        slot.runner = asyncio.create_task(self._run(row, slot, text, attachments, origin is not None))
+        slot.runner = asyncio.create_task(self._run(row, slot, text, attachments, origin is not None,
+                                                    snapshot=snapshot, role_context=context))
         self.notify()
         return task(created)
 
-    async def _run(self, row, slot, text, attachments, workflow):
+    async def _run(self, row, slot, text, attachments, workflow, *, snapshot, role_context):
         sid, tid = row['id'], slot.tid
         status, error = 'failed', None
+        role_timeout = snapshot['timeout'] if snapshot is not None else None
+        deadline = asyncio.timeout(role_timeout)
         try:
             if slot.cancel:
                 return
-            driver = await self._open(row, slot)
-            if slot.cancel:
-                return
-            self.update(sid, 'waiting_approval' if slot.approvals else 'running', slot)
-            async with asyncio.timeout(self.turn_timeout):
+            async with deadline:
+                driver = await self._open(row, slot, frozen_config=snapshot['effective'] if snapshot is not None else None)
+                if slot.cancel:
+                    return
+                self.update(sid, 'waiting_approval' if slot.approvals else 'running', slot)
+                if role_context is not None:
+                    self.store.role_context_submitted(sid)
+                if role_timeout is None:
+                    deadline.reschedule(asyncio.get_running_loop().time() + self.turn_timeout)
                 await driver.send(text, attachments)
             if workflow and not slot.failure and not slot.cancel:
                 # Read the actual native settings, not the requested defaults. Missing telemetry isn't turn failure.
@@ -355,12 +448,18 @@ class Runtime:
                 slot.failure = '原生 Agent 改变了已绑定会话。'
             if slot.failure:
                 error = slot.failure
-            else:
+            elif not slot.cancel:
+                if role_context is not None:
+                    self.store.role_context_delivered(sid, tid, role_context)
+                    self.notify()
                 status = 'completed'
         except asyncio.CancelledError:
             error = slot.failure or (None if slot.cancel else '原生 Agent 回合被中断。')
         except WorkbenchError as exc:
             error = exc.detail
+        except TimeoutError:
+            error = ('角色会话达到执行时限；未标记为成功。' if role_timeout is not None and deadline.expired()
+                     else '原生 Agent 操作超时。')
         except Exception as exc:
             error = error_detail(exc, '原生 Agent 未完成该回合。')
         finally:
@@ -644,11 +743,19 @@ class Runtime:
         return self.registry.record_connection(provider, 'ready', path)
 
     def configure_view(self, row):
-        return self.settings.view(row['provider'], 'session', row['project_id'], row, self.store.fields(row['id']))
+        pid, provider, sid = row['project_id'], row['provider'], row['id']
+        dynamic = self.store.fields(sid)
+        if (snapshot := role_snapshot(row)) is not None:
+            config = snapshot['effective']
+            return dict(values=config, effective=config, sources=dict.fromkeys(config, 'session'),
+                        fields=list(fields(self.registry.adapter(provider), dynamic).values()))
+        return self.settings.view(provider, 'session', pid, row, dynamic)
 
     async def configure(self, row, values):
         if row['workflow'] is not None:
             raise WorkbenchError(409, '请在工作流节点中配置此会话。')
+        if row['role_snapshot'] is not None:
+            raise WorkbenchError(409, '角色会话配置已冻结；请使用所需配置新建会话。')
         sid, provider, pid = row['id'], row['provider'], row['project_id']
         self.ensure_idle(sid)
         slot = self.slots.get(sid)
@@ -726,6 +833,9 @@ class Runtime:
         workflow = row['workflow'] is not None
         if workflow and name not in ('models', 'state'):
             raise WorkbenchError(409, '此会话的上下文由关联工作流管理。')
+        role = row['role_snapshot'] is not None
+        if role and name == 'fork':
+            raise WorkbenchError(409, '角色会话不能分叉原生上下文；请新建会话。')
         if name == 'configure':
             if set(data) != {'values'} or not isinstance(data['values'], dict):
                 raise WorkbenchError(422, '需要提供配置 values 对象。')
@@ -749,7 +859,7 @@ class Runtime:
             active = row['active_task'] is not None and row['status'] in ('running', 'waiting_approval')
             idle_native = row['native_id'] is not None and not row['archived'] and row['status'] not in (
                 'starting', 'running', 'waiting_approval', 'cancelling')
-            state['actions'] = {k: bool(not workflow and caps[k] and
+            state['actions'] = {k: bool(not workflow and caps[k] and (not role or k != 'fork') and
                                         (idle_native if k in ('compact', 'fork') else active)
                                         and offered.get(k, True)) for k in ('compact', 'fork', 'queue', 'steer')}
             state['actions']['forkBefore'] = bool(state['actions']['fork'] and offered.get('forkBefore') is True

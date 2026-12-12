@@ -58,6 +58,33 @@ it('keeps document selection intact when closing a shared Agent tab', () => {
   expect(store.getState().active.chapters).toEqual(chapter)
 })
 
+it('replaces the saved role draft without activating it over the Skill tab', () => {
+  const store = createTabs()
+  const { open, replaceRole, close } = store.getState()
+  const draft = { roleTab: 'roleDraft', id: 'draft', title: '新建角色' } as const
+  const skill = { skillId: 'same-id', title: '编辑 Skill' }
+  const role = { roleTab: 'role', id: 'same-id', title: '角色定义' } as const
+  open(draft)
+  open(skill)
+  replaceRole(draft, role)
+  expect(store.getState().active.agent).toBe(skill)
+  expect(store.getState().tabs).toEqual([role, skill])
+  close(skill)
+  expect(store.getState().active.agent).toBe(role)
+})
+
+it('shows only Skill delivery evidenced by the runtime, not planned or user-supplied values', () => {
+  const { rows } = timeline([
+    event(1, 'notice', { transmittedSkills: ['only-a-plan'] }),
+    event(2, 'role.context', { instructionMode: 'initial-user-message', transmittedSkills: ['dialogue', 'outline'] }),
+    event(3, 'role.context', { instructionMode: 'none', transmittedSkills: [] }, 'next'),
+  ])
+  expect(rows.filter(row => row.type === 'role-context')).toMatchObject([
+    { taskId: 'task', instructions: 'initial-user-message', skills: ['dialogue', 'outline'] },
+    { taskId: 'next', instructions: 'none', skills: [] },
+  ])
+})
+
 describe('Agent attachment and managed path boundary', () => {
   const volume = '1'.repeat(32), chapter = '2'.repeat(32), path = `chapters/${volume}/${chapter}.md`
   it('accepts bounded Windows/relative references but not encoded traversal, sibling roots or URI schemes', () => {
